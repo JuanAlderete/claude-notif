@@ -22,7 +22,7 @@ pub fn enviar(aviso: &Aviso, uri: &str) {
             r#"<toast activationType="protocol" launch="{}"><visual><binding template="ToastGeneric"><text>{} · {}</text><text>{}</text></binding></visual><audio silent="true"/></toast>"#,
             escapar(uri),
             escapar(&aviso.proyecto),
-            escapar(aviso.estado.texto()),
+            escapar(&aviso.texto_estado()),
             escapar(&aviso.resumen)
         );
         let doc = XmlDocument::new()?;

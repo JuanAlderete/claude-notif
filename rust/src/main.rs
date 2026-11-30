@@ -10,6 +10,8 @@ mod foco;
 mod origen;
 mod hook;
 mod pila;
+mod preferencias;
+mod turno;
 mod uri;
 mod win;
 
@@ -54,7 +56,20 @@ fn correr_hook() {
     let leer = |ruta: &str| std::fs::read_to_string(ruta).ok();
     let entrypoint = std::env::var("CLAUDE_CODE_ENTRYPOINT").ok();
     let origen = win::ventana::localizar(entrypoint.as_deref());
-    let ctx = aviso::Contexto { entrypoint: entrypoint.as_deref(), hora: win::hora_local(), leer_archivo: &leer, origen };
+    let prefs = preferencias::cargar(&|| std::fs::read_to_string(win::ruta_preferencias()?).ok());
+    let ahora_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_millis()).ok())
+        .unwrap_or(0);
+    let ctx = aviso::Contexto {
+        entrypoint: entrypoint.as_deref(),
+        hora: win::hora_local(),
+        leer_archivo: &leer,
+        origen,
+        ahora_ms,
+        min_turno_segundos: prefs.min_turno_segundos,
+    };
     hook::procesar(&crudo, &ctx, &PuertosReales);
 }
 

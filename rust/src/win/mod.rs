@@ -19,6 +19,11 @@ pub fn dir_temp() -> PathBuf {
     std::env::temp_dir().join("claude-notif")
 }
 
+/// Ruta de `%APPDATA%\claude-notif\ajustes.json`; None si Windows no define APPDATA.
+pub fn ruta_preferencias() -> Option<PathBuf> {
+    Some(PathBuf::from(std::env::var_os("APPDATA")?).join("claude-notif").join("ajustes.json"))
+}
+
 pub fn hora_local() -> (u32, u32) {
     let t: SYSTEMTIME = unsafe { GetLocalTime() };
     (t.wHour as u32, t.wMinute as u32)
