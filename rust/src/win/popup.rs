@@ -142,7 +142,7 @@ impl Popup {
         // Sin interrupciones (pantalla completa, bloqueada, No molestar): solo la entrada del Centro, sin tarjeta ni sonido.
         // No se toca el timer de inactividad: si no hay nada más, el popup se cierra solo.
         if !crate::no_molestar::mostrar_tarjeta(super::no_molestar::estado_usuario(), super::no_molestar::perfil_no_molestar()) {
-            super::toast::enviar(&aviso, &uri::armar(&aviso.cwd, &aviso.sesion, aviso.abrir_chat, &aviso.origen));
+            enviar_toast(&aviso);
             return;
         }
         // Se dibuja antes de sacar la tarjeta vieja de la misma sesión: si el dibujo falla, la vieja queda.
@@ -182,8 +182,7 @@ impl Popup {
             self.enganchar_foco();
         }
         self.commit();
-        let a = &self.tarjetas[0].aviso;
-        super::toast::enviar(a, &uri::armar(&a.cwd, &a.sesion, a.abrir_chat, &a.origen));
+        enviar_toast(&self.tarjetas[0].aviso);
         if espera {
             if sonar {
                 let wav = super::ancho(&format!("{}\\Media\\Windows Notify Messaging.wav", std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into())));
@@ -454,6 +453,11 @@ impl Popup {
 
 /// ¿Ya estás mirando ese chat? VS Code: la ventana del proyecto al frente. Terminal: esa ventana con la pestaña
 /// del chat activa (con otra pestaña delante, el aviso igual aparece).
+/// Entrada del Centro de notificaciones (con o sin tarjeta).
+fn enviar_toast(a: &Aviso) {
+    super::toast::enviar(a, &uri::armar(&a.cwd, &a.sesion, a.abrir_chat, &a.origen));
+}
+
 fn chat_al_frente(aviso: &Aviso) -> bool {
     match &aviso.origen {
         Origen::Vscode => vscode_del_proyecto_al_frente(&aviso.proyecto) || (!aviso.worktree.is_empty() && vscode_del_proyecto_al_frente(&aviso.worktree)),
