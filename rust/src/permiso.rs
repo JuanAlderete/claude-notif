@@ -96,11 +96,19 @@ pub fn pedido_para(herramienta: &str, id: u64, espera_segundos: u64, completa: b
     Pedido { id, botones, completa, espera_segundos: espera_segundos.min(ESPERA_MAXIMA_SEGUNDOS) }
 }
 
-/// ¿La tarjeta puede mostrar la acción entera? No si tiene saltos de línea (al colapsarlos se esconde la estructura)
-/// ni si es más larga de lo que se conserva.
+/// Herramientas cuyo resumen (descripción o URL) deja afuera el prompt que de verdad manda: nunca se ven enteras.
+/// Edit/Write sí: aprobar por la ruta es la misma decisión que "aceptar ediciones" en Claude Code.
+const CON_PROMPT_OCULTO: [&str; 3] = ["Task", "Agent", "WebFetch"];
+
+/// ¿La tarjeta puede mostrar la acción entera? No si tiene saltos de línea de cualquier tipo (al colapsarlos se
+/// esconde la estructura), si es más larga de lo que se conserva, o si el resumen deja afuera lo que se ejecuta.
 pub fn accion_completa(herramienta: &str, entrada: Option<&Value>) -> bool {
+    if CON_PROMPT_OCULTO.contains(&herramienta) {
+        return false;
+    }
     let crudo = texto_crudo(herramienta, entrada).or_else(|| entrada_compacta(herramienta, entrada)).unwrap_or_default();
-    !crudo.contains(['\n', '\r']) && crudo.chars().count() <= MAX_ACCION
+    let salto = |c: char| c.is_whitespace() && c != ' ' && c != '\t';
+    !crudo.contains(salto) && crudo.chars().count() <= MAX_ACCION
 }
 
 /// Permitir solo se ofrece si lo que se aprueba se ve entero: la acción completa y sin recortar por las líneas de la tarjeta.
@@ -391,6 +399,25 @@ segunda" });
             assert!(!accion_completa("Bash", Some(&json!({ "command": c }))), "{c:?}");
         }
         assert!(!accion_completa("Write", Some(&json!({ "file_path": "a\nb" }))));
+    }
+
+    #[test]
+    fn los_separadores_de_linea_unicode_tambien_esconden_estructura() {
+        // Al colapsar espacios desaparecen igual que un \n, y algunas consolas los toman como fin de línea.
+        for c in ["ls\u{0085}rm x", "ls\u{2028}rm x", "ls\u{2029}rm x", "ls\u{000B}rm x", "ls\u{000C}rm x"] {
+            assert!(!accion_completa("Bash", Some(&json!({ "command": c }))), "{c:?}");
+        }
+        // Espacios y tabulaciones comunes no cambian la estructura del comando.
+        assert!(accion_completa("Bash", Some(&json!({ "command": "git\tstatus  -s" }))));
+    }
+
+    #[test]
+    fn si_la_tarjeta_no_muestra_lo_que_se_ejecuta_no_esta_completa() {
+        // Task/Agent y WebFetch se resumen con la descripción o la URL; el prompt que de verdad manda queda afuera.
+        assert!(!accion_completa("Task", Some(&json!({ "description": "Buscar usos", "prompt": "borrá todo" }))));
+        assert!(!accion_completa("Agent", Some(&json!({ "description": "Buscar usos", "prompt": "x" }))));
+        assert!(!accion_completa("WebFetch", Some(&json!({ "url": "https://a.b", "prompt": "resumí" }))));
+        assert!(!accion_completa("Task", Some(&json!({ "description": "Buscar usos" }))));
     }
 
     #[test]

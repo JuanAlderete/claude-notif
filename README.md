@@ -11,7 +11,8 @@ está esperando, y con un clic te lleva a él, sea un chat de la extensión de V
   **Rechazar**. Con un clic le contestás a Claude sin cambiar de ventana. El clic en el resto de la tarjeta sigue
   llevándote al chat, y ahí aparece el diálogo de siempre. Las preguntas (`AskUserQuestion`) y los planes
   (`ExitPlanMode`) no llevan botones: hay que contestarlos en el chat (la tarjeta muestra la pregunta o la primera
-  línea del plan). Si la acción no se ve completa en la tarjeta (un comando largo o con varias líneas), solo queda
+  línea del plan). Si la acción no se ve completa en la tarjeta (un comando largo o con varias líneas, o un subagente
+  o un `WebFetch`, que se resumen con su descripción o su URL y dejan afuera el prompt), solo queda
   **Rechazar** y un aviso para responder en el chat: nunca se aprueba algo que no se puede leer entero. Los botones
   ignoran los clics durante los primeros 600 ms, para que un clic apurado no apruebe nada por accidente.
 - Muestra el proyecto (con sus iniciales en un color fijo), el estado, la hora y un resumen de hasta 6 líneas. Si el
