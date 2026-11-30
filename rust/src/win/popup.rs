@@ -7,8 +7,10 @@ use crate::animacion::{cubica_entrada, quintica_salida};
 use crate::aviso::{Aviso, Estado};
 use crate::arranque::{Arranque, arrancar};
 use crate::botones::{self, Boton};
+use crate::cola::{self, Clase, Cola, Entrada};
 use crate::origen::Origen;
 use crate::pendientes::{Estado as EstadoPedido, PENDIENTES, ahora_ms};
+use crate::preferencias;
 use crate::permiso::{Decision, Mensaje, Pedido, leer_mensaje, notificacion_redundante};
 use crate::{foco, pila, uri};
 use std::cell::{Cell, RefCell};
@@ -49,7 +51,9 @@ const T_PEDIDO: usize = 0x3_0000;
 /// Un pedido nacido con el popup espera este rato a que su hook se enganche; si no, la tarjeta sale.
 const ENGANCHE_MS: u64 = 10_000;
 const AUTO_CIERRE_MS: u32 = 8_000;
-// Sin tarjetas, el proceso se cierra: en reposo no existe (0 MB, 0 % CPU).
+/// Cuántos destinos muertos se descartan por pulsación del atajo antes de rendirse hasta la próxima.
+const INTENTOS_ATAJO: usize = 8;
+// Sin tarjetas ni chats en la cola, el proceso se cierra: en reposo no existe (0 MB, 0 % CPU).
 const INACTIVO_MS: u32 = 60 * 1000;
 
 static VENTANA: AtomicIsize = AtomicIsize::new(0);
@@ -98,6 +102,8 @@ struct Popup {
     siguiente_id: u32,
     ganchos: Vec<HWINEVENTHOOK>,
     visible: bool,
+    /// Chats que esperan por vos (el atajo global te lleva al próximo). Mantiene vivo al popup.
+    cola: Cola,
 }
 
 /// Contesta un pedido de permiso. Solo cuenta la primera respuesta: lo que llegue después no cambia nada.
@@ -165,9 +171,12 @@ impl Popup {
             return;
         }
         if chat_al_frente(&aviso) {
-            resolver(aviso.pedido, Decision::SinDecision); // ya lo estás viendo: sale el diálogo normal
+            self.cola.quitar(&cola::clave(&aviso.sesion, &aviso.cwd)); // ya lo estás viendo: no queda nada por ver
+            resolver(aviso.pedido, Decision::SinDecision); // sale el diálogo normal
             return;
         }
+        // Lo que no viste queda en la cola aunque la tarjeta no aparezca (pantalla completa, No molestar).
+        self.cola.agregar(entrada_de(&aviso, ahora_ms()));
         // Sin interrupciones (pantalla completa, bloqueada, No molestar): solo la entrada del Centro, sin tarjeta ni sonido.
         // No se toca el timer de inactividad: si no hay nada más, el popup se cierra solo.
         if !crate::no_molestar::mostrar_tarjeta(super::no_molestar::estado_usuario(), super::no_molestar::perfil_no_molestar()) {
@@ -386,6 +395,10 @@ impl Popup {
         if !self.tarjetas.is_empty() || !self.saliendo.is_empty() {
             return;
         }
+        self.cola.purgar(ahora_ms());
+        if !self.cola.vacia() {
+            return; // todavía hay chats esperando: el atajo tiene que seguir andando
+        }
         let Ok(mut cerrando) = CERRANDO.lock() else { return };
         let mut msg = MSG::default();
         let hay_avisos = unsafe { PeekMessageW(&mut msg, self.hwnd, WM_AVISO, WM_AVISO, PM_NOREMOVE).as_bool() };
@@ -488,20 +501,35 @@ impl Popup {
         }
         match (zona, self.tarjetas.iter().find(|t| t.id == id)) {
             // El botón contesta primero: al sacar la tarjeta, la salida ya no puede pisar la decisión.
-            (Zona::Boton(b), Some(t)) => resolver(t.aviso.pedido, b.decision()),
+            (Zona::Boton(b), Some(t)) => {
+                resolver(t.aviso.pedido, b.decision());
+                self.cola.quitar(&cola::clave(&t.aviso.sesion, &t.aviso.cwd)); // decidido: ya no espera por vos
+            }
             (Zona::Cuerpo, Some(t)) => {
-                let d = uri::Destino { cwd: t.aviso.cwd.clone(), sesion: t.aviso.sesion.clone(), chat: t.aviso.abrir_chat, origen: t.aviso.origen.clone() };
-                unsafe {
-                    let _ = AllowSetForegroundWindow(ASFW_ANY);
-                }
-                std::thread::spawn(move || super::abrir::abrir(&d));
+                self.cola.quitar(&cola::clave(&t.aviso.sesion, &t.aviso.cwd));
+                ir_al_chat(destino_de(&t.aviso));
             }
             _ => {}
         }
         self.iniciar_salida(id, true);
     }
 
+    /// El atajo: lleva al próximo chat de la cola. Si su ventana ya no existe se descarta y se prueba el siguiente.
+    fn ir_al_siguiente(&mut self) {
+        let Some(e) = self.cola.tomar(ahora_ms(), &super::abrir::destino_vivo, INTENTOS_ATAJO) else { return };
+        let tarjetas: Vec<u32> = self.tarjetas.iter().filter(|t| cola::clave(&t.aviso.sesion, &t.aviso.cwd) == e.clave).map(|t| t.id).collect();
+        for id in tarjetas {
+            self.iniciar_salida(id, true);
+        }
+        ir_al_chat(e.destino);
+    }
+
     fn revisar_foco(&mut self) {
+        // Los chats de la cola que ya tenés al frente dejan de esperar, tengan tarjeta o no.
+        let vistos: Vec<String> = self.cola.entradas().iter().filter(|e| chat_al_frente_de(&e.destino.origen, &e.proyecto, &e.worktree)).map(|e| e.clave.clone()).collect();
+        for clave in vistos {
+            self.cola.quitar(&clave);
+        }
         let ids: Vec<u32> = self.tarjetas.iter().filter(|t| chat_al_frente(&t.aviso)).map(|t| t.id).collect();
         for id in ids {
             self.iniciar_salida(id, true);
@@ -560,11 +588,32 @@ fn enviar_toast(a: &Aviso) {
 /// ¿Ya estás mirando ese chat? VS Code: la ventana del proyecto al frente. Terminal: esa ventana con la pestaña
 /// del chat activa (con otra pestaña delante, el aviso igual aparece).
 fn chat_al_frente(aviso: &Aviso) -> bool {
-    match &aviso.origen {
-        Origen::Vscode => vscode_del_proyecto_al_frente(&aviso.proyecto) || (!aviso.worktree.is_empty() && vscode_del_proyecto_al_frente(&aviso.worktree)),
+    chat_al_frente_de(&aviso.origen, &aviso.proyecto, &aviso.worktree)
+}
+
+fn chat_al_frente_de(origen: &Origen, proyecto: &str, worktree: &str) -> bool {
+    match origen {
+        Origen::Vscode => vscode_del_proyecto_al_frente(proyecto) || (!worktree.is_empty() && vscode_del_proyecto_al_frente(worktree)),
         Origen::Ventana { hwnd, titulo } => super::ventana::esta_al_frente(*hwnd, titulo),
         Origen::Ninguno => false,
     }
+}
+
+fn destino_de(a: &Aviso) -> uri::Destino {
+    uri::Destino { cwd: a.cwd.clone(), sesion: a.sesion.clone(), chat: a.abrir_chat, origen: a.origen.clone() }
+}
+
+fn entrada_de(a: &Aviso, ahora_ms: u64) -> Entrada {
+    let clase = if a.estado == Estado::Termino { Clase::Termino } else { Clase::Espera };
+    Entrada { clave: cola::clave(&a.sesion, &a.cwd), clase, desde_ms: ahora_ms, destino: destino_de(a), proyecto: a.proyecto.clone(), worktree: a.worktree.clone() }
+}
+
+/// Lleva a la persona al chat, fuera del hilo de mensajes (abrir puede esperar a VS Code).
+fn ir_al_chat(d: uri::Destino) {
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
+    std::thread::spawn(move || super::abrir::abrir(&d));
 }
 
 fn vscode_del_proyecto_al_frente(proyecto: &str) -> bool {
@@ -635,6 +684,10 @@ unsafe extern "system" fn proc_ventana(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
                 con_popup(|p| p.revisar_foco());
                 return LRESULT(0);
             }
+            WM_HOTKEY if wp.0 as i32 == super::atajo::ID_ATAJO => {
+                con_popup(|p| p.ir_al_siguiente());
+                return LRESULT(0);
+            }
             WM_VENCIDO => {
                 con_popup(|p| p.pedido_vencido(wp.0 as u64));
                 return LRESULT(0);
@@ -671,6 +724,7 @@ unsafe extern "system" fn proc_ventana(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
                 return LRESULT(0);
             }
             WM_DESTROY => {
+                super::atajo::liberar(hwnd);
                 PostQuitMessage(0);
                 return LRESULT(0);
             }
@@ -751,6 +805,7 @@ fn iniciar_y_atender(inicial: Option<Aviso>) -> windows::core::Result<()> {
         let margen = (4.0 * escala) as i32;
         let _ = SetWindowPos(hwnd, HWND_TOPMOST, area.right - ancho_px - margen, area.bottom - alto_px - margen, ancho_px, alto_px, SWP_NOACTIVATE);
 
+        let prefs = preferencias::cargar(&|| std::fs::read_to_string(super::ruta_preferencias()?).ok());
         let g = Grafica::nueva(hwnd, escala)?;
         let popup = Popup {
             hwnd,
@@ -765,6 +820,7 @@ fn iniciar_y_atender(inicial: Option<Aviso>) -> windows::core::Result<()> {
             siguiente_id: 0,
             ganchos: vec![],
             visible: false,
+            cola: Cola::nueva(prefs.cola_termino_minutos * 60_000),
         };
         popup.region(None);
         POPUP.with(|c| *c.borrow_mut() = Some(popup));
@@ -804,6 +860,7 @@ fn iniciar_y_atender(inicial: Option<Aviso>) -> windows::core::Result<()> {
             },
         );
         SetTimer(hwnd, T_INACTIVO, INACTIVO_MS, None);
+        super::atajo::registrar(hwnd, &prefs.atajo);
         if let Some(aviso) = inicial {
             mostrar_o_soltar(aviso);
         }

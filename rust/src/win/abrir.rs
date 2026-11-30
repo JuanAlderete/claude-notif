@@ -82,3 +82,13 @@ fn abrir_chat(d: &Destino, espera_ms: u64) {
         }
     }
 }
+
+/// ¿Tiene sentido llevar a la persona a ese destino? Una terminal cuya ventana se cerró ya no existe; sin origen no hay a dónde ir.
+/// VS Code siempre cuenta: si la ventana del proyecto no está, `abrir` la abre.
+pub fn destino_vivo(d: &Destino) -> bool {
+    match d.origen {
+        Origen::Ventana { hwnd, .. } => super::ventana::existe(hwnd),
+        Origen::Vscode => true,
+        Origen::Ninguno => false,
+    }
+}

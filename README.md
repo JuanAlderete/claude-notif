@@ -19,6 +19,15 @@ está esperando, y con un clic te lleva a él, sea un chat de la extensión de V
   chat corre en un worktree de Claude (`.claude/worktrees/<nombre>`), muestra el repo y el nombre del worktree.
 - **Clic**: trae al frente la ventana de VS Code del proyecto (y abre esa sesión de la extensión), o la ventana de
   terminal donde corre el chat. La ✕ cierra la tarjeta.
+- **Atajo global** (`Ctrl+Alt+C` por defecto): lleva al próximo chat que te espera, aunque la tarjeta ya se haya ido.
+  El orden es primero los chats que esperan una respuesta (permiso o pregunta), el más viejo antes, y después los
+  "Terminó" que todavía no viste. Cada pulsación enfoca uno y lo saca de la cola; también sale cuando vas a ese chat
+  por tu cuenta, o cuando contestás su permiso desde la tarjeta. Los "Terminó" vencen a los 30 minutos. Una cola
+  con chats mantiene vivo el popup (si no, se cierra al minuto). Se cambia en `%APPDATA%\claude-notif\ajustes.json`:
+  `"atajo": "Ctrl+Shift+N"` (modificadores `Ctrl`, `Alt`, `Shift` y `Win`; tecla de la A a la Z, del 0 al 9 o de la
+  F1 a la F24; hace falta al menos un modificador) y `"cola_termino_minutos": 30`. Si el atajo no se entiende se
+  usa el de fábrica, y si otra aplicación ya lo tiene el motivo queda en `%TEMP%\claude-notif\errores.log`; en los
+  dos casos lo demás sigue andando.
 - No avisa si ya estás mirando ese chat; en una terminal con varias pestañas, solo cuenta la pestaña del chat.
 - También deja una copia en el Centro de notificaciones de Windows (sin banner), si las notificaciones están activadas.
 
