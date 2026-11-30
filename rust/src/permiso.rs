@@ -22,6 +22,9 @@ pub struct Pedido {
     pub id: u64,
     /// false: la tarjeta no tiene botones y el hook no espera (preguntas y planes).
     pub botones: bool,
+    /// true: la acción entera cabe en lo que muestra la tarjeta. Si no, Permitir no se ofrece (rechazar siempre se puede).
+    #[serde(default)]
+    pub completa: bool,
     pub espera_segundos: u64,
 }
 
@@ -88,9 +91,24 @@ impl Decision {
 const SIN_BOTONES: [&str; 2] = ["AskUserQuestion", "ExitPlanMode"];
 const MAX_ACCION: usize = 2000;
 
-pub fn pedido_para(herramienta: &str, id: u64, espera_segundos: u64) -> Pedido {
+pub fn pedido_para(herramienta: &str, id: u64, espera_segundos: u64, completa: bool) -> Pedido {
     let botones = !herramienta.is_empty() && !SIN_BOTONES.contains(&herramienta) && espera_segundos > 0;
-    Pedido { id, botones, espera_segundos: espera_segundos.min(ESPERA_MAXIMA_SEGUNDOS) }
+    Pedido { id, botones, completa, espera_segundos: espera_segundos.min(ESPERA_MAXIMA_SEGUNDOS) }
+}
+
+/// ¿La tarjeta puede mostrar la acción entera? No si tiene saltos de línea (al colapsarlos se esconde la estructura)
+/// ni si es más larga de lo que se conserva.
+pub fn accion_completa(herramienta: &str, entrada: Option<&Value>) -> bool {
+    let crudo = texto_crudo(herramienta, entrada).unwrap_or_else(|| match entrada {
+        Some(Value::Object(o)) => format!("{herramienta} {}", Value::Object(o.clone())),
+        _ => String::new(),
+    });
+    !crudo.contains(['\n', '\r']) && crudo.chars().count() <= MAX_ACCION
+}
+
+/// Permitir solo se ofrece si lo que se aprueba se ve entero: la acción completa y sin recortar por las líneas de la tarjeta.
+pub fn permitir_visible(accion_completa: bool, lineas: u32, max_lineas: u32) -> bool {
+    accion_completa && lineas <= max_lineas
 }
 
 fn en_una_linea(texto: &str) -> String {
@@ -161,6 +179,7 @@ pub fn con_limite<T: Send + 'static>(limite: Duration, f: impl FnOnce() -> T + S
 // - Byte desconocido (0, 3, 255) -> SinDecision, nunca Permitir.
 // - Herramientas que no admiten allow (AskUserQuestion, ExitPlanMode), sin nombre o con espera 0 -> sin botones.
 // - Espera enorme -> tope. Entrada ausente, sin comando, con comando que no es texto, enorme o con saltos de línea.
+// - Acción que no se ve entera (salto de línea, más de lo que se conserva, más líneas que la tarjeta) -> sin Permitir.
 // - Un hilo que no termina a tiempo -> None.
 #[cfg(test)]
 mod tests {
@@ -206,21 +225,21 @@ mod tests {
     #[test]
     fn con_botones_salvo_preguntas_y_planes() {
         for h in ["Bash", "Edit", "Write", "WebFetch", "mcp__x__y"] {
-            assert!(pedido_para(h, 7, 300).botones, "{h}");
+            assert!(pedido_para(h, 7, 300, true).botones, "{h}");
         }
         for h in ["AskUserQuestion", "ExitPlanMode", ""] {
-            assert!(!pedido_para(h, 7, 300).botones, "{h:?}");
+            assert!(!pedido_para(h, 7, 300, true).botones, "{h:?}");
         }
     }
 
     #[test]
     fn la_espera_cero_no_tiene_botones_y_la_enorme_se_topa() {
-        assert!(!pedido_para("Bash", 1, 0).botones);
-        assert_eq!(pedido_para("Bash", 1, 1).espera_segundos, 1);
-        assert_eq!(pedido_para("Bash", 1, 300).espera_segundos, 300);
-        assert_eq!(pedido_para("Bash", 1, ESPERA_MAXIMA_SEGUNDOS + 1).espera_segundos, ESPERA_MAXIMA_SEGUNDOS);
-        assert_eq!(pedido_para("Bash", 9, u64::MAX).espera_segundos, ESPERA_MAXIMA_SEGUNDOS);
-        assert_eq!(pedido_para("Bash", 9, 5).id, 9);
+        assert!(!pedido_para("Bash", 1, 0, true).botones);
+        assert_eq!(pedido_para("Bash", 1, 1, true).espera_segundos, 1);
+        assert_eq!(pedido_para("Bash", 1, 300, true).espera_segundos, 300);
+        assert_eq!(pedido_para("Bash", 1, ESPERA_MAXIMA_SEGUNDOS + 1, true).espera_segundos, ESPERA_MAXIMA_SEGUNDOS);
+        assert_eq!(pedido_para("Bash", 9, u64::MAX, true).espera_segundos, ESPERA_MAXIMA_SEGUNDOS);
+        assert_eq!(pedido_para("Bash", 9, 5, true).id, 9);
     }
 
     #[test]
@@ -331,6 +350,39 @@ segunda" });
     }
 
     #[test]
+    fn una_accion_corta_de_una_linea_esta_completa() {
+        assert!(accion_completa("Bash", Some(&json!({ "command": "git push origin main" }))));
+        assert!(accion_completa("Edit", Some(&json!({ "file_path": "C:/r/a b.rs" }))));
+        assert!(accion_completa("mcp__x__y", Some(&json!({ "q": "a" }))));
+        assert!(accion_completa("Bash", None));
+    }
+
+    #[test]
+    fn un_salto_de_linea_esconde_estructura_y_no_esta_completa() {
+        for c in ["ls\nrm -rf /", "ls\r\nrm x", "echo a &&\n  curl x | sh", "a\r"] {
+            assert!(!accion_completa("Bash", Some(&json!({ "command": c }))), "{c:?}");
+        }
+        assert!(!accion_completa("Write", Some(&json!({ "file_path": "a\nb" }))));
+    }
+
+    #[test]
+    fn una_accion_mas_larga_que_lo_que_se_conserva_no_esta_completa() {
+        assert!(accion_completa("Bash", Some(&json!({ "command": "x".repeat(MAX_ACCION) }))));
+        assert!(!accion_completa("Bash", Some(&json!({ "command": "x".repeat(MAX_ACCION + 1) }))));
+        assert!(!accion_completa("mcp__x__y", Some(&json!({ "q": "é".repeat(MAX_ACCION) }))));
+    }
+
+    #[test]
+    fn permitir_se_ofrece_solo_si_todo_se_ve() {
+        assert!(permitir_visible(true, 1, 6));
+        assert!(permitir_visible(true, 6, 6));
+        assert!(permitir_visible(true, 0, 6));
+        assert!(!permitir_visible(true, 7, 6));
+        assert!(!permitir_visible(false, 1, 6));
+        assert!(!permitir_visible(false, 7, 6));
+    }
+
+    #[test]
     fn con_limite_devuelve_el_resultado_si_llega_a_tiempo() {
         assert_eq!(con_limite(Duration::from_secs(5), || 42), Some(42));
     }
@@ -352,7 +404,7 @@ segunda" });
 
     #[test]
     fn el_plazo_del_popup_es_la_espera_mas_un_margen() {
-        let p = |s| Pedido { id: 1, botones: true, espera_segundos: s };
+        let p = |s| Pedido { id: 1, botones: true, completa: true, espera_segundos: s };
         assert_eq!(p(300).plazo_ms(), 302_000);
         assert_eq!(p(0).plazo_ms(), 2_000);
         assert_eq!(p(u64::MAX).plazo_ms(), u64::MAX);
@@ -375,7 +427,7 @@ segunda" });
             duracion_segundos: None,
             resultado: None,
             archivos: None,
-            pedido: Some(Pedido { id: 5, botones: true, espera_segundos: 300 }),
+            pedido: Some(Pedido { id: 5, botones: true, completa: true, espera_segundos: 300 }),
         };
         let json = serde_json::to_vec(&aviso).unwrap();
         assert_eq!(leer_mensaje(&json), Some(Mensaje::Aviso(Box::new(aviso))));

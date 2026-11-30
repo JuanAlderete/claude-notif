@@ -203,8 +203,8 @@ mod tests {
         let f = Falso { respuesta_tras_lanzar: Decision::Rechazar, ..Falso::nuevo(false, true) };
         assert_eq!(procesar(PERMISO, &ctx(), &f), Resultado::Decidido(Decision::Rechazar));
         assert_eq!(f.lanzados.borrow().len(), 1);
-        assert_eq!(f.lanzados.borrow()[0].pedido, Some(Pedido { id: 1, botones: true, espera_segundos: 300 }));
-        assert_eq!(*f.esperados.borrow(), vec![Pedido { id: 1, botones: true, espera_segundos: 300 }]);
+        assert_eq!(f.lanzados.borrow()[0].pedido, Some(Pedido { id: 1, botones: true, completa: true, espera_segundos: 300 }));
+        assert_eq!(*f.esperados.borrow(), vec![Pedido { id: 1, botones: true, completa: true, espera_segundos: 300 }]);
     }
 
     #[test]

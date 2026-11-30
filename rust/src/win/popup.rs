@@ -73,6 +73,8 @@ struct Tarjeta {
     raiz: IDCompositionVisual2,
     contenido: IDCompositionVisual2,
     cerrar: IDCompositionVisual2,
+    /// false: la acción no se ve entera, la tarjeta solo tiene Rechazar.
+    permitir: bool,
     /// Realce de Permitir y Rechazar, ya ubicados sobre cada botón; solo en tarjetas con botones.
     realce_botones: Option<[IDCompositionVisual2; 2]>,
 }
@@ -252,7 +254,7 @@ impl Popup {
                 realce_botones = Some([armar(0)?, armar(1)?]);
             }
             self.siguiente_id = (self.siguiente_id + 1) & 0xFFFF;
-            Ok(Tarjeta { id: self.siguiente_id, espera: aviso.estado != Estado::Termino, aviso, alto: d.alto, top: f32::NAN, raiz, contenido, cerrar, realce_botones })
+            Ok(Tarjeta { id: self.siguiente_id, espera: aviso.estado != Estado::Termino, aviso, alto: d.alto, top: f32::NAN, raiz, contenido, cerrar, permitir: d.permitir, realce_botones })
         }
     }
 
@@ -413,7 +415,7 @@ impl Popup {
             }
         }
         let t = self.tarjetas.iter().find(|t| x >= TARJETA_X && x <= TARJETA_X + ANCHO && y >= t.top - 2.0 && y <= t.top + t.alto)?;
-        let boton = t.realce_botones.as_ref().and_then(|_| botones::boton_en(x - TARJETA_X, y - t.top, t.alto));
+        let boton = t.realce_botones.as_ref().and_then(|_| botones::boton_en(x - TARJETA_X, y - t.top, t.alto, t.permitir));
         Some((t.id, boton.map_or(Zona::Cuerpo, Zona::Boton)))
     }
 

@@ -5,6 +5,7 @@ use crate::animacion::muestras;
 use crate::botones::{self, Boton};
 use crate::aviso::{Aviso, Estado};
 use crate::color::{self, GRIS_TARJETA, MONOGRAMAS, Rgb, TEXTO};
+use crate::permiso;
 use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Foundation::{HMODULE, HWND, POINT};
 use windows::Win32::Graphics::Direct2D::Common::*;
@@ -45,6 +46,8 @@ pub struct Dibujo {
     pub alto: f32,
     pub cuerpo: IDCompositionSurface,
     pub cerrar: IDCompositionSurface,
+    /// false: la acción no se ve entera y la tarjeta solo ofrece Rechazar.
+    pub permitir: bool,
     /// Realce de cada botón (Permitir, Rechazar) bajo el mouse; solo en una tarjeta con botones.
     pub realce_botones: Option<[IDCompositionSurface; 2]>,
 }
@@ -170,7 +173,11 @@ impl Grafica {
             let y_resumen = 12.0 + LINEA + 1.0 + LINEA + 1.0;
             let y_fin = (y_resumen + alto_resumen).max(12.0 + 38.0);
             let con_botones = aviso.pedido.is_some_and(|p| p.botones);
-            let alto = if con_botones { botones::alto_con_botones(y_fin) } else { y_fin + 13.0 };
+            // m.height cubre el texto entero aunque la tarjeta lo recorte a MAX_LINEAS.
+            let lineas = m.lineCount.max((m.height / LINEA).ceil() as u32);
+            let permitir = con_botones && permiso::permitir_visible(aviso.pedido.is_some_and(|p| p.completa), lineas, MAX_LINEAS);
+            let y_botones = if con_botones && !permitir { y_fin + LINEA } else { y_fin };
+            let alto = if con_botones { botones::alto_con_botones(y_botones) } else { y_fin + 13.0 };
 
             let cuerpo = self.superficie(ANCHO + 2.0 * MARGEN, alto + 2.0 * MARGEN)?;
             self.pintar(&cuerpo, |dc| {
@@ -237,12 +244,16 @@ impl Grafica {
                 if alto_resumen > 0.0 {
                     dc.DrawTextLayout(D2D_POINT_2F { x: tx, y: MARGEN + y_resumen }, &resumen, &pincel(c_secundario)?, D2D1_DRAW_TEXT_OPTIONS_CLIP);
                 }
+                if con_botones && !permitir {
+                    let aviso_largo = self.texto(botones::AVISO_NO_COMPLETA, &f_cuerpo, TEXTO_ANCHO, LINEA, true)?;
+                    dc.DrawTextLayout(D2D_POINT_2F { x: tx, y: MARGEN + y_fin }, &aviso_largo, &principal, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                }
                 if con_botones {
                     let f_boton = self.formato(13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?;
                     f_boton.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
                     f_boton.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
                     let y = MARGEN + botones::y_fila(alto);
-                    for b in Boton::AMBOS {
+                    for b in Boton::AMBOS.into_iter().filter(|b| permitir || *b != Boton::Permitir) {
                         let x = MARGEN + b.x();
                         let (relleno, letra) = match b {
                             Boton::Permitir => (color(Rgb(255, 255, 255), 0.94), color(Rgb(0x1C, 0x1C, 0x1E), 1.0)),
@@ -279,7 +290,7 @@ impl Grafica {
             })?;
 
             let realce_botones = if con_botones { Some([self.realce(Rgb(0, 0, 0), 0.12)?, self.realce(Rgb(255, 255, 255), 0.16)?]) } else { None };
-            Ok(Dibujo { alto, cuerpo, cerrar, realce_botones })
+            Ok(Dibujo { alto, cuerpo, cerrar, permitir, realce_botones })
         }
     }
 

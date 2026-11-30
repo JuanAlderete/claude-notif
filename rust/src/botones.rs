@@ -2,6 +2,8 @@
 
 use crate::permiso::Decision;
 
+/// Lo que se lee en lugar de Permitir cuando la acción no se ve entera.
+pub const AVISO_NO_COMPLETA: &str = "No se ve completa: respondé en el chat";
 pub const ALTO: f32 = 28.0;
 pub const ANCHO: f32 = 104.0;
 /// Donde empieza el primer botón: alineado con el texto de la tarjeta.
@@ -52,13 +54,13 @@ pub fn y_fila(alto: f32) -> f32 {
     alto - AIRE_ABAJO - ALTO
 }
 
-/// El botón bajo el punto (x, y), en coordenadas de la tarjeta. Los bordes izquierdo y superior cuentan; el derecho y el inferior no.
-pub fn boton_en(x: f32, y: f32, alto: f32) -> Option<Boton> {
+/// El botón bajo el punto (x, y), en coordenadas de la tarjeta. Sin `permitir`, ese botón no existe. Los bordes izquierdo y superior cuentan; el derecho y el inferior no.
+pub fn boton_en(x: f32, y: f32, alto: f32, permitir: bool) -> Option<Boton> {
     let arriba = y_fila(alto);
     if y < arriba || y >= arriba + ALTO {
         return None;
     }
-    Boton::AMBOS.into_iter().find(|b| x >= b.x() && x < b.x() + ANCHO)
+    Boton::AMBOS.into_iter().filter(|b| permitir || *b != Boton::Permitir).find(|b| x >= b.x() && x < b.x() + ANCHO)
 }
 
 // Modos de falla:
@@ -88,33 +90,44 @@ mod tests {
     #[test]
     fn acierta_cada_boton_con_dos_puntos_distintos() {
         let y = y_fila(ALTO_TARJETA) + 5.0;
-        assert_eq!(boton_en(70.0, y, ALTO_TARJETA), Some(Boton::Permitir));
-        assert_eq!(boton_en(150.0, y, ALTO_TARJETA), Some(Boton::Permitir));
-        assert_eq!(boton_en(180.0, y, ALTO_TARJETA), Some(Boton::Rechazar));
-        assert_eq!(boton_en(260.0, y + 10.0, ALTO_TARJETA), Some(Boton::Rechazar));
+        assert_eq!(boton_en(70.0, y, ALTO_TARJETA, true), Some(Boton::Permitir));
+        assert_eq!(boton_en(150.0, y, ALTO_TARJETA, true), Some(Boton::Permitir));
+        assert_eq!(boton_en(180.0, y, ALTO_TARJETA, true), Some(Boton::Rechazar));
+        assert_eq!(boton_en(260.0, y + 10.0, ALTO_TARJETA, true), Some(Boton::Rechazar));
     }
 
     #[test]
     fn el_hueco_el_costado_y_otras_alturas_no_son_botones() {
         let y = y_fila(ALTO_TARJETA) + 5.0;
         let hueco = X + ANCHO + SEPARACION / 2.0;
-        assert_eq!(boton_en(hueco, y, ALTO_TARJETA), None);
-        assert_eq!(boton_en(X - 1.0, y, ALTO_TARJETA), None);
-        assert_eq!(boton_en(Boton::Rechazar.x() + ANCHO + 1.0, y, ALTO_TARJETA), None);
-        assert_eq!(boton_en(70.0, y_fila(ALTO_TARJETA) - 1.0, ALTO_TARJETA), None);
-        assert_eq!(boton_en(70.0, 10.0, ALTO_TARJETA), None);
-        assert_eq!(boton_en(70.0, ALTO_TARJETA, ALTO_TARJETA), None);
-        assert_eq!(boton_en(-5.0, -5.0, ALTO_TARJETA), None);
+        assert_eq!(boton_en(hueco, y, ALTO_TARJETA, true), None);
+        assert_eq!(boton_en(X - 1.0, y, ALTO_TARJETA, true), None);
+        assert_eq!(boton_en(Boton::Rechazar.x() + ANCHO + 1.0, y, ALTO_TARJETA, true), None);
+        assert_eq!(boton_en(70.0, y_fila(ALTO_TARJETA) - 1.0, ALTO_TARJETA, true), None);
+        assert_eq!(boton_en(70.0, 10.0, ALTO_TARJETA, true), None);
+        assert_eq!(boton_en(70.0, ALTO_TARJETA, ALTO_TARJETA, true), None);
+        assert_eq!(boton_en(-5.0, -5.0, ALTO_TARJETA, true), None);
     }
 
     #[test]
     fn los_bordes_cuentan_por_la_izquierda_y_arriba() {
         let arriba = y_fila(ALTO_TARJETA);
-        assert_eq!(boton_en(X, arriba, ALTO_TARJETA), Some(Boton::Permitir));
-        assert_eq!(boton_en(X + ANCHO, arriba, ALTO_TARJETA), None);
-        assert_eq!(boton_en(X + ANCHO - 0.01, arriba + ALTO - 0.01, ALTO_TARJETA), Some(Boton::Permitir));
-        assert_eq!(boton_en(X, arriba + ALTO, ALTO_TARJETA), None);
-        assert_eq!(boton_en(Boton::Rechazar.x(), arriba, ALTO_TARJETA), Some(Boton::Rechazar));
+        assert_eq!(boton_en(X, arriba, ALTO_TARJETA, true), Some(Boton::Permitir));
+        assert_eq!(boton_en(X + ANCHO, arriba, ALTO_TARJETA, true), None);
+        assert_eq!(boton_en(X + ANCHO - 0.01, arriba + ALTO - 0.01, ALTO_TARJETA, true), Some(Boton::Permitir));
+        assert_eq!(boton_en(X, arriba + ALTO, ALTO_TARJETA, true), None);
+        assert_eq!(boton_en(Boton::Rechazar.x(), arriba, ALTO_TARJETA, true), Some(Boton::Rechazar));
+    }
+
+    #[test]
+    fn sin_permitir_solo_queda_rechazar() {
+        let y = y_fila(ALTO_TARJETA) + 5.0;
+        assert_eq!(boton_en(70.0, y, ALTO_TARJETA, false), None);
+        assert_eq!(boton_en(X, y_fila(ALTO_TARJETA), ALTO_TARJETA, false), None);
+        assert_eq!(boton_en(X + ANCHO - 1.0, y, ALTO_TARJETA, false), None);
+        assert_eq!(boton_en(180.0, y, ALTO_TARJETA, false), Some(Boton::Rechazar));
+        assert_eq!(boton_en(Boton::Rechazar.x(), y, ALTO_TARJETA, false), Some(Boton::Rechazar));
+        assert_eq!(boton_en(70.0, y, ALTO_TARJETA, true), Some(Boton::Permitir));
     }
 
     #[test]

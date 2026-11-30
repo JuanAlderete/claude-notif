@@ -142,8 +142,11 @@ pub fn construir_aviso(entrada: &Value, ctx: &Contexto) -> Option<Aviso> {
         },
         "PermissionRequest" => {
             let herramienta = entrada.get("tool_name").and_then(Value::as_str).unwrap_or("");
-            pedido = Some(permiso::pedido_para(herramienta, ctx.id_pedido, ctx.permiso_espera_segundos));
-            (Estado::Permiso, permiso::resumen_accion(herramienta, entrada.get("tool_input")))
+            let entrada_herramienta = entrada.get("tool_input");
+            let texto = permiso::resumen_accion(herramienta, entrada_herramienta);
+            let completa = permiso::accion_completa(herramienta, entrada_herramienta) && texto.chars().count() <= MAX_RESUMEN;
+            pedido = Some(permiso::pedido_para(herramienta, ctx.id_pedido, ctx.permiso_espera_segundos, completa));
+            (Estado::Permiso, texto)
         }
         _ => return None,
     };
@@ -349,7 +352,7 @@ mod tests {
     fn permission_request_de_bash_es_permiso_con_el_comando_y_botones() {
         let a = construir_aviso(&permiso("Bash", json!({ "command": "git push origin main", "description": "sube" })), &ctx(&sin_archivo)).unwrap();
         assert_eq!((a.estado.clone(), a.resumen.as_str(), a.proyecto.as_str(), a.sesion.as_str()), (Estado::Permiso, "git push origin main", "ordenes", "s1"));
-        assert_eq!(a.pedido, Some(Pedido { id: 1, botones: true, espera_segundos: 300 }));
+        assert_eq!(a.pedido, Some(Pedido { id: 1, botones: true, completa: true, espera_segundos: 300 }));
     }
 
     #[test]
@@ -388,6 +391,17 @@ mod tests {
         let a = construir_aviso(&permiso("Bash", json!({ "command": "x".repeat(10_000) })), &ctx(&sin_archivo)).unwrap();
         assert_eq!(a.resumen.chars().count(), MAX_RESUMEN);
         assert!(a.resumen.ends_with('…'));
+    }
+
+    #[test]
+    fn el_permiso_es_completo_solo_si_la_tarjeta_muestra_la_accion_entera() {
+        let completa = |h: &str, e: Value| construir_aviso(&permiso(h, e), &ctx(&sin_archivo)).unwrap().pedido.unwrap().completa;
+        assert!(completa("Bash", json!({ "command": "x".repeat(MAX_RESUMEN) })));
+        assert!(!completa("Bash", json!({ "command": "x".repeat(MAX_RESUMEN + 1) })));
+        assert!(!completa("Bash", json!({ "command": "echo ok
+rm -rf ~" })));
+        assert!(completa("Bash", json!({ "command": "echo ok" })));
+        assert!(!completa("Bash", json!({ "command": "x ".repeat(5_000) })));
     }
 
     #[test]
