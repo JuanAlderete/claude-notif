@@ -44,6 +44,14 @@ impl Boton {
     }
 }
 
+/// Cuánto después de aparecer entera la tarjeta empiezan a valer los clics en los botones.
+pub const ARMADO_MS: u64 = 600;
+
+/// ¿Ya valen los clics en Permitir y Rechazar? Evita aprobar de un clic que iba para otra ventana. El reloj se inyecta.
+pub fn armado(ahora_ms: u64, aparecio_ms: u64) -> bool {
+    ahora_ms >= aparecio_ms.saturating_add(ARMADO_MS)
+}
+
 /// Alto de la tarjeta una vez que se le suman los botones debajo del texto (que termina en `y_fin_texto`).
 pub fn alto_con_botones(y_fin_texto: f32) -> f32 {
     y_fin_texto + AIRE_ARRIBA + ALTO + AIRE_ABAJO
@@ -65,6 +73,7 @@ pub fn boton_en(x: f32, y: f32, alto: f32, permitir: bool) -> Option<Boton> {
 
 // Modos de falla:
 // - Fuera de la fila (arriba, abajo), de los botones (a la izquierda, en la separación, a la derecha) -> None.
+// - Armado: antes de 600 ms desde que la tarjeta terminó de entrar no valen los clics; reloj atrasado -> no armado.
 // - Bordes: el primer píxel de cada botón cuenta; el que sigue al último, no.
 #[cfg(test)]
 mod tests {
@@ -128,6 +137,22 @@ mod tests {
         assert_eq!(boton_en(180.0, y, ALTO_TARJETA, false), Some(Boton::Rechazar));
         assert_eq!(boton_en(Boton::Rechazar.x(), y, ALTO_TARJETA, false), Some(Boton::Rechazar));
         assert_eq!(boton_en(70.0, y, ALTO_TARJETA, true), Some(Boton::Permitir));
+    }
+
+    #[test]
+    fn los_clics_no_valen_antes_de_los_600_ms_de_aparecer() {
+        assert!(!armado(1_000, 1_000));
+        assert!(!armado(1_599, 1_000));
+        assert!(armado(1_600, 1_000));
+        assert!(armado(9_000, 1_000));
+    }
+
+    #[test]
+    fn antes_de_aparecer_o_con_reloj_raro_no_esta_armado() {
+        assert!(!armado(0, 1_000));
+        assert!(!armado(500, 1_000));
+        assert!(!armado(u64::MAX - 1, u64::MAX));
+        assert!(armado(u64::MAX, u64::MAX - 600));
     }
 
     #[test]

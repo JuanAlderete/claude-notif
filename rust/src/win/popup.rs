@@ -8,7 +8,7 @@ use crate::aviso::{Aviso, Estado};
 use crate::arranque::{Arranque, arrancar};
 use crate::botones::{self, Boton};
 use crate::origen::Origen;
-use crate::pendientes::PENDIENTES;
+use crate::pendientes::{PENDIENTES, ahora_ms};
 use crate::permiso::{Decision, Mensaje, Pedido, leer_mensaje};
 use crate::{foco, pila, uri};
 use std::cell::{Cell, RefCell};
@@ -35,6 +35,7 @@ const AIRE_ARRIBA: f32 = 16.0; // la ✕ sobresale 8 DIP y el hover sube 2
 const ALTO_MAXIMO: f32 = 760.0;
 const MAX_VISIBLES: usize = 4;
 const SALIDA: f32 = 420.0;
+const ENTRADA_MS: u64 = 520;
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_AVISO: u32 = WM_APP + 1;
@@ -75,6 +76,8 @@ struct Tarjeta {
     cerrar: IDCompositionVisual2,
     /// false: la acción no se ve entera, la tarjeta solo tiene Rechazar.
     permitir: bool,
+    /// Cuándo terminó de aparecer (ms del reloj de pendientes): los botones se arman un rato después.
+    aparecio_ms: u64,
     /// Realce de Permitir y Rechazar, ya ubicados sobre cada botón; solo en tarjetas con botones.
     realce_botones: Option<[IDCompositionVisual2; 2]>,
 }
@@ -201,7 +204,7 @@ impl Popup {
         self.reubicar();
         // Entrada: desde afuera de la pantalla, con desaceleración larga.
         let nueva = &self.tarjetas[0];
-        self.mover_x(&nueva.raiz, TARJETA_X + SALIDA, TARJETA_X, 520, quintica_salida);
+        self.mover_x(&nueva.raiz, TARJETA_X + SALIDA, TARJETA_X, ENTRADA_MS as u32, quintica_salida);
         self.opacidad(&nueva.raiz, 0.0, 1.0, 260, quintica_salida);
         if !self.visible {
             unsafe {
@@ -254,7 +257,7 @@ impl Popup {
                 realce_botones = Some([armar(0)?, armar(1)?]);
             }
             self.siguiente_id = (self.siguiente_id + 1) & 0xFFFF;
-            Ok(Tarjeta { id: self.siguiente_id, espera: aviso.estado != Estado::Termino, aviso, alto: d.alto, top: f32::NAN, raiz, contenido, cerrar, permitir: d.permitir, realce_botones })
+            Ok(Tarjeta { id: self.siguiente_id, espera: aviso.estado != Estado::Termino, aviso, alto: d.alto, top: f32::NAN, raiz, contenido, cerrar, permitir: d.permitir, aparecio_ms: ahora_ms() + ENTRADA_MS, realce_botones })
         }
     }
 
@@ -467,6 +470,10 @@ impl Popup {
 
     fn clic(&mut self, x: f32, y: f32) {
         let Some((id, zona)) = self.zona_en(x, y) else { return };
+        // Un clic que cae en un botón recién aparecido no decide nada: pudo ir dirigido a la ventana de atrás.
+        if matches!(zona, Zona::Boton(_)) && self.tarjetas.iter().find(|t| t.id == id).is_some_and(|t| !botones::armado(ahora_ms(), t.aparecio_ms)) {
+            return;
+        }
         match (zona, self.tarjetas.iter().find(|t| t.id == id)) {
             // El botón contesta primero: al sacar la tarjeta, la salida ya no puede pisar la decisión.
             (Zona::Boton(b), Some(t)) => resolver(t.aviso.pedido, b.decision()),
