@@ -22,6 +22,13 @@ mod win;
 use std::io::{Read, Write};
 use std::os::windows::process::CommandExt;
 
+/// El aviso como viaja por el pipe; queda una copia en %TEMP% para diagnosticar qué origen se detectó.
+fn serializar_y_guardar(aviso: &aviso::Aviso) -> Option<Vec<u8>> {
+    let datos = serde_json::to_vec(aviso).ok()?;
+    let _ = std::fs::write(win::dir_temp().join("ultimo-aviso.json"), &datos);
+    Some(datos)
+}
+
 struct PuertosReales;
 
 impl hook::Puertos for PuertosReales {
@@ -31,13 +38,11 @@ impl hook::Puertos for PuertosReales {
         let _ = std::fs::write(dir.join("ultima-entrada.json"), crudo);
     }
     fn enviar(&self, aviso: &aviso::Aviso) -> bool {
-        let Ok(datos) = serde_json::to_vec(aviso) else { return false };
-        let _ = std::fs::write(win::dir_temp().join("ultimo-aviso.json"), &datos); // diagnóstico: qué origen se detectó
+        let Some(datos) = serializar_y_guardar(aviso) else { return false };
         win::pipe::enviar(&datos)
     }
     fn pedir(&self, aviso: &aviso::Aviso, pedido: &permiso::Pedido) -> Option<permiso::Decision> {
-        let datos = serde_json::to_vec(aviso).ok()?;
-        let _ = std::fs::write(win::dir_temp().join("ultimo-aviso.json"), &datos);
+        let datos = serializar_y_guardar(aviso)?;
         win::pipe::pedir(&datos, pedido.espera_segundos)
     }
     fn esperar_pedido(&self, pedido: &permiso::Pedido) -> permiso::Decision {

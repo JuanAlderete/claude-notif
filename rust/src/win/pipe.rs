@@ -39,6 +39,12 @@ fn entregar(h: HANDLE, datos: &[u8]) -> bool {
     }
 }
 
+fn cerrar(h: HANDLE) {
+    unsafe {
+        let _ = CloseHandle(h);
+    }
+}
+
 fn leer_byte(h: HANDLE) -> Option<u8> {
     let (mut b, mut n) = ([0u8; 1], 0u32);
     (unsafe { ReadFile(h, Some(&mut b), Some(&mut n), None) }.is_ok() && n == 1).then_some(b[0])
@@ -48,9 +54,7 @@ fn leer_byte(h: HANDLE) -> Option<u8> {
 pub fn enviar(datos: &[u8]) -> bool {
     let Some(h) = conectar() else { return false };
     let confirmado = entregar(h, datos);
-    unsafe {
-        let _ = CloseHandle(h);
-    }
+    cerrar(h);
     confirmado
 }
 
@@ -60,18 +64,14 @@ pub fn enviar(datos: &[u8]) -> bool {
 pub fn pedir(datos: &[u8], espera_segundos: u64) -> Option<Decision> {
     let h = conectar()?;
     if !entregar(h, datos) {
-        unsafe {
-            let _ = CloseHandle(h);
-        }
+        cerrar(h);
         return None;
     }
     let crudo = h.0 as isize;
     // Con tiempo vencido el handle no se cierra: el hilo sigue leyendo y el proceso termina enseguida.
     let leido = permiso::con_limite(Duration::from_secs(espera_segundos), move || leer_byte(HANDLE(crudo as _))).flatten();
     if leido.is_some() {
-        unsafe {
-            let _ = CloseHandle(h);
-        }
+        cerrar(h);
     }
     Some(leido.map_or(Decision::SinDecision, Decision::desde_byte))
 }
