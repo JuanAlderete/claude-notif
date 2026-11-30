@@ -1,0 +1,74 @@
+// Sin consola: el popup y `abrir` no muestran ventanas negras. El hook igual recibe stdin de Claude Code.
+#![windows_subsystem = "windows"]
+
+mod ajustes;
+mod animacion;
+mod arranque;
+mod aviso;
+mod color;
+mod foco;
+mod origen;
+mod hook;
+mod pila;
+mod uri;
+mod win;
+
+use std::io::Read;
+use std::os::windows::process::CommandExt;
+
+struct PuertosReales;
+
+impl hook::Puertos for PuertosReales {
+    fn guardar_diagnostico(&self, crudo: &str) {
+        let dir = win::dir_temp();
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(dir.join("ultima-entrada.json"), crudo);
+    }
+    fn enviar(&self, aviso: &aviso::Aviso) -> bool {
+        let Ok(datos) = serde_json::to_vec(aviso) else { return false };
+        let _ = std::fs::write(win::dir_temp().join("ultimo-aviso.json"), &datos); // diagnóstico: qué origen se detectó
+        win::pipe::enviar(&datos)
+    }
+    fn lanzar_popup(&self, aviso: &aviso::Aviso) -> bool {
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let Ok(exe) = std::env::current_exe() else { return false };
+        let Ok(json) = serde_json::to_string(aviso) else { return false };
+        // Que el popup no herede los pipes de stdio de Claude Code: si los heredara, Claude esperaría a que se cierren.
+        win::no_heredar_stdio();
+        std::process::Command::new(exe)
+            .arg("popup")
+            .arg(json)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW)
+            .spawn()
+            .is_ok()
+    }
+}
+
+fn correr_hook() {
+    let mut crudo = String::new();
+    let _ = std::io::stdin().read_to_string(&mut crudo);
+    let leer = |ruta: &str| std::fs::read_to_string(ruta).ok();
+    let entrypoint = std::env::var("CLAUDE_CODE_ENTRYPOINT").ok();
+    let origen = win::ventana::localizar(entrypoint.as_deref());
+    let ctx = aviso::Contexto { entrypoint: entrypoint.as_deref(), hora: win::hora_local(), leer_archivo: &leer, origen };
+    hook::procesar(&crudo, &ctx, &PuertosReales);
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    match args.get(1).map(String::as_str) {
+        Some("popup") => win::popup::correr(args.get(2).and_then(|j| serde_json::from_str(j).ok())),
+        Some("abrir") => {
+            if let Some(d) = args.get(2).and_then(|u| uri::leer(u)) {
+                win::abrir::abrir(&d);
+            }
+        }
+        Some("instalar") => std::process::exit(win::instalar::instalar()),
+        // Por defecto (y con "hook"): lo llama Claude Code. Siempre sale con 0 para no frenarlo.
+        _ => correr_hook(),
+    }
+}

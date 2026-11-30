@@ -1,0 +1,110 @@
+//! Dónde vive el chat que avisó: la extensión de VS Code, una ventana de terminal concreta, o no se sabe.
+//! Lo decide el hook con lo que puede ver de su propio proceso; el popup lo usa para el clic y para el foco.
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Origen {
+    /// La extensión o la terminal integrada de VS Code: el clic enfoca la ventana del proyecto.
+    Vscode,
+    /// Una terminal (Windows Terminal, conhost, ...): el clic trae esa ventana. `titulo` es el de la pestaña
+    /// del chat si se pudo leer (vacío si no).
+    Ventana { hwnd: i64, titulo: String },
+    /// No se encontró: el clic solo cierra la tarjeta (nunca abre VS Code por las dudas).
+    Ninguno,
+}
+
+/// Un proceso de la cadena de padres del hook, del más cercano al más lejano.
+pub struct Ancestro {
+    pub exe: String,
+    /// Ventana principal visible del proceso, si tiene.
+    pub ventana: Option<i64>,
+}
+
+pub fn elegir(entrypoint: Option<&str>, consola: Option<(i64, String)>, ancestros: &[Ancestro], terminales: &[i64]) -> Origen {
+    let es = |a: &Ancestro, exe: &str| a.exe.eq_ignore_ascii_case(exe);
+    if entrypoint == Some("claude-vscode") || ancestros.iter().any(|a| es(a, "Code.exe")) {
+        return Origen::Vscode;
+    }
+    if let Some((hwnd, titulo)) = consola {
+        return Origen::Ventana { hwnd, titulo };
+    }
+    let padre_con_ventana = ancestros.iter().filter(|a| !es(a, "explorer.exe")).find_map(|a| a.ventana);
+    let unica_terminal = match terminales {
+        [hwnd] => Some(*hwnd),
+        _ => None,
+    };
+    match padre_con_ventana.or(unica_terminal) {
+        Some(hwnd) => Origen::Ventana { hwnd, titulo: String::new() },
+        None => Origen::Ninguno,
+    }
+}
+
+fn sin_marca(t: &str) -> &str {
+    t.trim_start_matches(|c: char| !c.is_alphanumeric()).trim_end()
+}
+
+/// ¿Es la misma pestaña? Claude antepone un spinner o una marca ("⠂ ", "✳ ") que cambia todo el tiempo.
+pub fn mismo_titulo(a: &str, b: &str) -> bool {
+    let (a, b) = (sin_marca(a), sin_marca(b));
+    !a.is_empty() && a == b
+}
+
+// Modos de falla:
+// - Extensión de VS Code o VS Code entre los padres -> Vscode, aunque haya consola.
+// - Consola con ventana dueña -> esa ventana y su título.
+// - Sin consola: el primer padre con ventana, salteando explorer.exe (el escritorio no es la terminal).
+// - Nada de lo anterior y una sola terminal abierta -> esa; con varias o ninguna -> Ninguno.
+// - Títulos: spinner distinto, sin spinner, vacíos, distintos.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn a(exe: &str, ventana: Option<i64>) -> Ancestro {
+        Ancestro { exe: exe.into(), ventana }
+    }
+
+    #[test]
+    fn la_extension_de_vscode_gana_siempre() {
+        assert_eq!(elegir(Some("claude-vscode"), Some((5, "x".into())), &[a("WindowsTerminal.exe", Some(7))], &[7]), Origen::Vscode);
+    }
+
+    #[test]
+    fn vscode_entre_los_padres_es_su_terminal_integrada() {
+        assert_eq!(elegir(Some("cli"), Some((5, "x".into())), &[a("bash.exe", None), a("Code.exe", Some(3))], &[]), Origen::Vscode);
+    }
+
+    #[test]
+    fn la_consola_da_la_ventana_y_la_pestana() {
+        let o = elegir(Some("cli"), Some((5, "⠂ Notificaciones".into())), &[a("WindowsTerminal.exe", Some(7))], &[7]);
+        assert_eq!(o, Origen::Ventana { hwnd: 5, titulo: "⠂ Notificaciones".into() });
+    }
+
+    #[test]
+    fn sin_consola_sube_hasta_el_primer_padre_con_ventana() {
+        let cadena = [a("claude-notif.exe", None), a("powershell.exe", None), a("WindowsTerminal.exe", Some(7)), a("explorer.exe", Some(1))];
+        assert_eq!(elegir(Some("cli"), None, &cadena, &[7, 8]), Origen::Ventana { hwnd: 7, titulo: String::new() });
+    }
+
+    #[test]
+    fn el_escritorio_no_cuenta_como_terminal() {
+        assert_eq!(elegir(Some("cli"), None, &[a("cmd.exe", None), a("explorer.exe", Some(1))], &[9]), Origen::Ventana { hwnd: 9, titulo: String::new() });
+        assert_eq!(elegir(None, None, &[a("EXPLORER.EXE", Some(1))], &[]), Origen::Ninguno);
+    }
+
+    #[test]
+    fn sin_pistas_y_varias_terminales_no_adivina() {
+        assert_eq!(elegir(Some("cli"), None, &[a("claude.exe", None)], &[9, 10]), Origen::Ninguno);
+        assert_eq!(elegir(None, None, &[], &[]), Origen::Ninguno);
+    }
+
+    #[test]
+    fn titulos_iguales_salvo_el_spinner() {
+        assert!(mismo_titulo("⠂ Notificaciones de Claude Code", "✳ Notificaciones de Claude Code"));
+        assert!(mismo_titulo("⠐ Notificaciones", "Notificaciones"));
+        assert!(!mismo_titulo("⠂ Notificaciones", "⠂ Otra sesión"));
+        assert!(!mismo_titulo("", "Notificaciones"));
+        assert!(!mismo_titulo("⠂ ", "✳ "));
+    }
+}

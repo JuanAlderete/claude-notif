@@ -1,0 +1,679 @@
+//! Popup: una ventana que no roba el foco, pegada abajo a la derecha. Todo es por eventos:
+//! pipe (avisos), mouse, timers puntuales y SetWinEventHook (ventana al frente). Sin polling.
+
+use super::dibujo::{self, ANCHO, CERRAR, Grafica, MARGEN};
+use crate::animacion::{cubica_entrada, quintica_salida};
+use crate::aviso::{Aviso, Estado};
+use crate::arranque::{Arranque, arrancar};
+use crate::origen::Origen;
+use crate::{foco, pila, uri};
+use std::cell::{Cell, RefCell};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicIsize, Ordering};
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::DirectComposition::{IDCompositionVisual2, IDCompositionVisual3};
+use windows::Win32::Graphics::Gdi::{CreateRectRgn, SetWindowRgn};
+use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_FILENAME, SND_NODEFAULT};
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{CreateMutexW, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
+use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext};
+use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{Interface, PCWSTR, w};
+
+const ANCHO_VENTANA: f32 = 392.0;
+const TARJETA_X: f32 = 22.0;
+const SEPARACION: f32 = 8.0;
+const AIRE_ABAJO: f32 = 16.0;
+const AIRE_ARRIBA: f32 = 16.0; // la ✕ sobresale 8 DIP y el hover sube 2
+const ALTO_MAXIMO: f32 = 760.0;
+const MAX_VISIBLES: usize = 4;
+const SALIDA: f32 = 420.0;
+
+const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_AVISO: u32 = WM_APP + 1;
+const WM_FOCO: u32 = WM_APP + 2;
+const T_REGION: usize = 1;
+const T_INACTIVO: usize = 2;
+const T_AUTO: usize = 0x1_0000;
+const T_QUITAR: usize = 0x2_0000;
+const AUTO_CIERRE_MS: u32 = 8_000;
+// Sin tarjetas, el proceso se cierra: en reposo no existe (0 MB, 0 % CPU).
+const INACTIVO_MS: u32 = 60 * 1000;
+
+static VENTANA: AtomicIsize = AtomicIsize::new(0);
+/// true desde que el popup decidió cerrarse: el pipe deja de aceptar (y de confirmar) avisos.
+/// Se toma junto con el PostMessage del aviso, así ningún aviso confirmado queda en una ventana que se destruye.
+static CERRANDO: Mutex<bool> = Mutex::new(false);
+
+thread_local! {
+    static POPUP: RefCell<Option<Popup>> = const { RefCell::new(None) };
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Zona {
+    Cuerpo,
+    Cerrar,
+}
+
+struct Tarjeta {
+    id: u32,
+    aviso: Aviso,
+    espera: bool,
+    alto: f32,
+    top: f32,
+    raiz: IDCompositionVisual2,
+    contenido: IDCompositionVisual2,
+    cerrar: IDCompositionVisual2,
+}
+
+struct Popup {
+    hwnd: HWND,
+    g: Grafica,
+    ancho_px: i32,
+    alto_px: i32,
+    alto: f32,
+    tarjetas: Vec<Tarjeta>,
+    saliendo: Vec<Tarjeta>,
+    hover: Option<(u32, Zona)>,
+    siguiendo_mouse: bool,
+    siguiente_id: u32,
+    ganchos: Vec<HWINEVENTHOOK>,
+    visible: bool,
+}
+
+fn px(p: &Popup, v: f32) -> f32 {
+    v * p.g.escala
+}
+
+impl Popup {
+    fn fondo(&self) -> f32 {
+        self.alto - AIRE_ABAJO
+    }
+
+    fn commit(&self) {
+        unsafe {
+            let _ = self.g.dcomp.Commit();
+        }
+    }
+
+    fn timer(&self, id: usize, ms: u32) {
+        unsafe {
+            SetTimer(self.hwnd, id, ms, None);
+        }
+    }
+
+    fn sin_timer(&self, id: usize) {
+        unsafe {
+            let _ = KillTimer(self.hwnd, id);
+        }
+    }
+
+    fn mover_x(&self, v: &IDCompositionVisual2, desde: f32, hasta: f32, ms: u32, curva: fn(f64) -> f64) {
+        if let Ok(a) = self.g.animacion(px(self, desde), px(self, hasta), ms, curva) {
+            unsafe {
+                let _ = v.SetOffsetX(&a);
+            }
+        }
+    }
+
+    fn mover_y(&self, v: &IDCompositionVisual2, desde: f32, hasta: f32, ms: u32, curva: fn(f64) -> f64) {
+        if let Ok(a) = self.g.animacion(px(self, desde), px(self, hasta), ms, curva) {
+            unsafe {
+                let _ = v.SetOffsetY(&a);
+            }
+        }
+    }
+
+    fn opacidad(&self, v: &IDCompositionVisual2, desde: f32, hasta: f32, ms: u32, curva: fn(f64) -> f64) {
+        if let (Ok(v3), Ok(a)) = (v.cast::<IDCompositionVisual3>(), self.g.animacion(desde, hasta, ms, curva)) {
+            unsafe {
+                let _ = v3.SetOpacity(&a);
+            }
+        }
+    }
+
+    fn mostrar(&mut self, aviso: Aviso, sonar: bool) {
+        if chat_al_frente(&aviso) {
+            return;
+        }
+        // Se dibuja antes de sacar la tarjeta vieja de la misma sesión: si el dibujo falla, la vieja queda.
+        let t = match self.g.dibujar(&aviso, super::enfasis()).and_then(|d| self.armar_visuales(aviso, d)) {
+            Ok(t) => t,
+            Err(e) => {
+                super::registrar_error("dibujar tarjeta", e);
+                return;
+            }
+        };
+        if !t.aviso.sesion.is_empty() {
+            let viejas: Vec<u32> = self.tarjetas.iter().filter(|v| v.aviso.sesion == t.aviso.sesion).map(|v| v.id).collect();
+            for id in viejas {
+                self.sacar(id);
+            }
+        }
+        let (id, espera) = (t.id, t.espera);
+        unsafe {
+            let _ = self.g.raiz.AddVisual(&t.raiz, true, None);
+        }
+        self.tarjetas.insert(0, t);
+        while self.tarjetas.len() > MAX_VISIBLES {
+            let i = self.tarjetas.iter().rposition(|t| !t.espera).unwrap_or(self.tarjetas.len() - 1);
+            let id_sobra = self.tarjetas[i].id;
+            self.sacar(id_sobra);
+        }
+        self.reubicar();
+        // Entrada: desde afuera de la pantalla, con desaceleración larga.
+        let nueva = &self.tarjetas[0];
+        self.mover_x(&nueva.raiz, TARJETA_X + SALIDA, TARJETA_X, 520, quintica_salida);
+        self.opacidad(&nueva.raiz, 0.0, 1.0, 260, quintica_salida);
+        if !self.visible {
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            }
+            self.visible = true;
+            self.enganchar_foco();
+        }
+        self.commit();
+        let a = &self.tarjetas[0].aviso;
+        super::toast::enviar(a, &uri::armar(&a.cwd, &a.sesion, a.abrir_chat, &a.origen));
+        if espera {
+            if sonar {
+                let wav = super::ancho(&format!("{}\\Media\\Windows Notify Messaging.wav", std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into())));
+                unsafe {
+                    let _ = PlaySoundW(PCWSTR(wav.as_ptr()), None, SND_FILENAME | SND_ASYNC | SND_NODEFAULT);
+                }
+            }
+        } else {
+            self.timer(T_AUTO + id as usize, AUTO_CIERRE_MS);
+        }
+        self.sin_timer(T_INACTIVO);
+    }
+
+    fn armar_visuales(&mut self, aviso: Aviso, d: dibujo::Dibujo) -> windows::core::Result<Tarjeta> {
+        let s = self.g.escala;
+        unsafe {
+            let raiz = self.g.dcomp.CreateVisual()?;
+            let contenido = self.g.dcomp.CreateVisual()?;
+            let cuerpo = self.g.dcomp.CreateVisual()?;
+            cuerpo.SetContent(&d.cuerpo)?;
+            cuerpo.SetOffsetX2(-MARGEN * s)?;
+            cuerpo.SetOffsetY2(-MARGEN * s)?;
+            contenido.AddVisual(&cuerpo, false, None)?;
+            raiz.AddVisual(&contenido, false, None)?;
+            raiz.SetOffsetX2(TARJETA_X * s)?;
+            let cerrar = self.g.dcomp.CreateVisual()?;
+            cerrar.SetContent(&d.cerrar)?;
+            cerrar.SetOffsetX2(-8.0 * s)?;
+            cerrar.SetOffsetY2(-8.0 * s)?;
+            self.siguiente_id = (self.siguiente_id + 1) & 0xFFFF;
+            Ok(Tarjeta { id: self.siguiente_id, espera: aviso.estado != Estado::Termino, aviso, alto: d.alto, top: f32::NAN, raiz, contenido, cerrar })
+        }
+    }
+
+    /// Lleva cada tarjeta a su lugar. Las que ya estaban se deslizan (FLIP): solo cambia el offset del visual.
+    fn reubicar(&mut self) {
+        let altos: Vec<f32> = self.tarjetas.iter().map(|t| t.alto).collect();
+        let tops = pila::posiciones(&altos, self.fondo(), SEPARACION);
+        let antes = self.tope_visible();
+        for (i, nuevo) in tops.into_iter().enumerate() {
+            let t = &self.tarjetas[i];
+            if t.top.is_nan() {
+                unsafe {
+                    let _ = t.raiz.SetOffsetY2(px(self, nuevo));
+                }
+            } else if (t.top - nuevo).abs() > 0.1 {
+                self.mover_y(&t.raiz, t.top, nuevo, 320, quintica_salida);
+            }
+            self.tarjetas[i].top = nuevo;
+        }
+        let despues = self.tope_visible();
+        self.region(match (antes, despues) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        });
+        self.timer(T_REGION, 650);
+    }
+
+    fn tope_visible(&self) -> Option<f32> {
+        self.tarjetas.iter().chain(&self.saliendo).map(|t| t.top).filter(|t| !t.is_nan()).reduce(f32::min)
+    }
+
+    /// Solo la franja con tarjetas recibe el mouse; el resto de la ventana deja pasar los clics.
+    fn region(&self, tope: Option<f32>) {
+        let arriba = tope.map_or(self.alto_px, |t| (px(self, t - AIRE_ARRIBA).max(0.0)) as i32);
+        unsafe {
+            let rgn = CreateRectRgn(0, arriba, self.ancho_px, self.alto_px);
+            SetWindowRgn(self.hwnd, rgn, true);
+        }
+    }
+
+    /// Tras las animaciones: valores fijos en lugar de las animaciones terminadas (las libera) y región justa.
+    fn asentar(&self) {
+        unsafe {
+            for t in &self.tarjetas {
+                let _ = t.raiz.SetOffsetX2(px(self, TARJETA_X));
+                let _ = t.raiz.SetOffsetY2(px(self, t.top));
+                if let Ok(v3) = t.raiz.cast::<IDCompositionVisual3>() {
+                    let _ = v3.SetOpacity2(1.0);
+                }
+            }
+        }
+        self.region(self.tope_visible());
+        self.commit();
+    }
+
+    fn sacar(&mut self, id: u32) {
+        if let Some(i) = self.tarjetas.iter().position(|t| t.id == id) {
+            let t = self.tarjetas.remove(i);
+            self.sin_timer(T_AUTO + id as usize);
+            if self.hover.is_some_and(|(h, _)| h == id) {
+                self.hover = None;
+            }
+            unsafe {
+                let _ = self.g.raiz.RemoveVisual(&t.raiz);
+            }
+        }
+    }
+
+    fn iniciar_salida(&mut self, id: u32, borrar_toast: bool) {
+        let Some(i) = self.tarjetas.iter().position(|t| t.id == id) else { return };
+        let t = self.tarjetas.remove(i);
+        self.sin_timer(T_AUTO + id as usize);
+        if self.hover.is_some_and(|(h, _)| h == id) {
+            self.hover = None;
+        }
+        if borrar_toast {
+            super::toast::borrar(&t.aviso);
+        }
+        self.mover_x(&t.raiz, TARJETA_X, TARJETA_X + SALIDA, 260, cubica_entrada);
+        self.opacidad(&t.raiz, 1.0, 0.0, 260, cubica_entrada);
+        self.saliendo.push(t);
+        self.timer(T_QUITAR + id as usize, 280);
+        self.commit();
+    }
+
+    fn terminar_salida(&mut self, id: u32) {
+        self.sin_timer(T_QUITAR + id as usize);
+        if let Some(i) = self.saliendo.iter().position(|t| t.id == id) {
+            let t = self.saliendo.remove(i);
+            unsafe {
+                let _ = self.g.raiz.RemoveVisual(&t.raiz);
+            }
+        }
+        self.reubicar();
+        self.commit();
+        self.ocultar_si_vacio();
+    }
+
+    fn ocultar_si_vacio(&mut self) {
+        if self.tarjetas.is_empty() && self.saliendo.is_empty() && self.visible {
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+            }
+            self.visible = false;
+            self.desenganchar_foco();
+            self.timer(T_INACTIVO, INACTIVO_MS);
+        }
+    }
+
+    /// Cierre por inactividad, sin perder avisos: con el candado tomado, si ya hay un aviso en la cola se queda;
+    /// si no, marca CERRANDO (el pipe deja de confirmar) y recién entonces destruye la ventana.
+    fn cerrar_si_inactivo(&mut self) {
+        if !self.tarjetas.is_empty() || !self.saliendo.is_empty() {
+            return;
+        }
+        let Ok(mut cerrando) = CERRANDO.lock() else { return };
+        let mut msg = MSG::default();
+        let hay_avisos = unsafe { PeekMessageW(&mut msg, self.hwnd, WM_AVISO, WM_AVISO, PM_NOREMOVE).as_bool() };
+        if hay_avisos {
+            return;
+        }
+        *cerrando = true;
+        drop(cerrando);
+        unsafe {
+            let _ = DestroyWindow(self.hwnd);
+        }
+    }
+
+    fn al_timer(&mut self, id: usize) {
+        match id {
+            T_REGION => {
+                self.sin_timer(T_REGION);
+                self.asentar();
+            }
+            T_INACTIVO => self.cerrar_si_inactivo(),
+            i if (T_AUTO..T_QUITAR).contains(&i) => {
+                let tarjeta = (i - T_AUTO) as u32;
+                if self.hover.is_some_and(|(h, _)| h == tarjeta) {
+                    self.timer(i, 2_000); // con el mouse encima no se va
+                } else {
+                    self.iniciar_salida(tarjeta, false);
+                }
+            }
+            i if i >= T_QUITAR => self.terminar_salida((i - T_QUITAR) as u32),
+            _ => {}
+        }
+    }
+
+    fn zona_en(&self, x: f32, y: f32) -> Option<(u32, Zona)> {
+        if let Some((h, _)) = self.hover {
+            if let Some(t) = self.tarjetas.iter().find(|t| t.id == h) {
+                let (cx, cy) = (TARJETA_X - 8.0 + CERRAR / 2.0, t.top - 2.0 - 8.0 + CERRAR / 2.0);
+                if (x - cx).powi(2) + (y - cy).powi(2) <= (CERRAR / 2.0).powi(2) {
+                    return Some((h, Zona::Cerrar));
+                }
+            }
+        }
+        self.tarjetas
+            .iter()
+            .find(|t| x >= TARJETA_X && x <= TARJETA_X + ANCHO && y >= t.top - 2.0 && y <= t.top + t.alto)
+            .map(|t| (t.id, Zona::Cuerpo))
+    }
+
+    fn poner_hover(&mut self, nuevo: Option<(u32, Zona)>) {
+        let (antes, despues) = (self.hover.map(|h| h.0), nuevo.map(|n| n.0));
+        self.hover = nuevo;
+        if antes == despues {
+            return;
+        }
+        let busca = |id: u32| self.tarjetas.iter().find(|t| t.id == id);
+        unsafe {
+            if let Some(t) = antes.and_then(busca) {
+                let _ = t.contenido.RemoveVisual(&t.cerrar);
+                self.mover_y(&t.contenido, -2.0, 0.0, 150, quintica_salida);
+            }
+            if let Some(t) = despues.and_then(busca) {
+                // insertAbove=false sin referencia = encima de todos los hermanos (con true quedaría detrás).
+                let _ = t.contenido.AddVisual(&t.cerrar, false, None);
+                self.mover_y(&t.contenido, 0.0, -2.0, 150, quintica_salida);
+            }
+        }
+        self.commit();
+    }
+
+    fn mover_mouse(&mut self, x: f32, y: f32) {
+        if !self.siguiendo_mouse {
+            let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: self.hwnd, dwHoverTime: 0 };
+            unsafe {
+                let _ = TrackMouseEvent(&mut tme);
+            }
+            self.siguiendo_mouse = true;
+        }
+        let z = self.zona_en(x, y);
+        self.poner_hover(z);
+    }
+
+    fn clic(&mut self, x: f32, y: f32) {
+        let Some((id, zona)) = self.zona_en(x, y) else { return };
+        if zona == Zona::Cuerpo {
+            if let Some(t) = self.tarjetas.iter().find(|t| t.id == id) {
+                let d = uri::Destino { cwd: t.aviso.cwd.clone(), sesion: t.aviso.sesion.clone(), chat: t.aviso.abrir_chat, origen: t.aviso.origen.clone() };
+                unsafe {
+                    let _ = AllowSetForegroundWindow(ASFW_ANY);
+                }
+                std::thread::spawn(move || super::abrir::abrir(&d));
+            }
+        }
+        self.iniciar_salida(id, true);
+    }
+
+    fn revisar_foco(&mut self) {
+        let ids: Vec<u32> = self.tarjetas.iter().filter(|t| chat_al_frente(&t.aviso)).map(|t| t.id).collect();
+        for id in ids {
+            self.iniciar_salida(id, true);
+        }
+    }
+
+    fn enganchar_foco(&mut self) {
+        unsafe {
+            for ev in [EVENT_SYSTEM_FOREGROUND, EVENT_OBJECT_NAMECHANGE] {
+                let h = SetWinEventHook(ev, ev, None, Some(evento_foco), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+                if !h.is_invalid() {
+                    self.ganchos.push(h);
+                }
+            }
+        }
+    }
+
+    fn desenganchar_foco(&mut self) {
+        for h in self.ganchos.drain(..) {
+            unsafe {
+                let _ = UnhookWinEvent(h);
+            }
+        }
+    }
+}
+
+/// ¿Ya estás mirando ese chat? VS Code: la ventana del proyecto al frente. Terminal: esa ventana con la pestaña
+/// del chat activa (con otra pestaña delante, el aviso igual aparece).
+fn chat_al_frente(aviso: &Aviso) -> bool {
+    match &aviso.origen {
+        Origen::Vscode => vscode_del_proyecto_al_frente(&aviso.proyecto) || (!aviso.worktree.is_empty() && vscode_del_proyecto_al_frente(&aviso.worktree)),
+        Origen::Ventana { hwnd, titulo } => super::ventana::esta_al_frente(*hwnd, titulo),
+        Origen::Ninguno => false,
+    }
+}
+
+fn vscode_del_proyecto_al_frente(proyecto: &str) -> bool {
+    unsafe {
+        let h = GetForegroundWindow();
+        if h.is_invalid() {
+            return false;
+        }
+        let mut titulo = [0u16; 512];
+        let n = GetWindowTextW(h, &mut titulo);
+        let titulo = String::from_utf16_lossy(&titulo[..n.max(0) as usize]);
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        let Ok(proc_) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return false };
+        let mut ruta = [0u16; 1024];
+        let mut largo = ruta.len() as u32;
+        let ok = QueryFullProcessImageNameW(proc_, PROCESS_NAME_WIN32, windows::core::PWSTR(ruta.as_mut_ptr()), &mut largo).is_ok();
+        let _ = CloseHandle(proc_);
+        if !ok {
+            return false;
+        }
+        let ruta = String::from_utf16_lossy(&ruta[..largo as usize]);
+        let exe = ruta.rsplit('\\').next().unwrap_or("");
+        foco::es_ventana_del_proyecto(exe, &titulo, proyecto)
+    }
+}
+
+unsafe extern "system" fn evento_foco(_: HWINEVENTHOOK, ev: u32, hwnd: HWND, objeto: i32, _: i32, _: u32, _: u32) {
+    unsafe {
+        if ev == EVENT_OBJECT_NAMECHANGE && (objeto != OBJID_WINDOW.0 || hwnd != GetForegroundWindow()) {
+            return;
+        }
+        let _ = PostMessageW(HWND(VENTANA.load(Ordering::Relaxed) as _), WM_FOCO, WPARAM(0), LPARAM(0));
+    }
+}
+
+fn con_popup(f: impl FnOnce(&mut Popup)) {
+    POPUP.with(|c| {
+        if let Ok(mut b) = c.try_borrow_mut() {
+            if let Some(p) = b.as_mut() {
+                f(p);
+            }
+        }
+    });
+}
+
+fn coords(p: &Popup, lp: LPARAM) -> (f32, f32) {
+    let x = (lp.0 & 0xFFFF) as i16 as f32;
+    let y = ((lp.0 >> 16) & 0xFFFF) as i16 as f32;
+    (x / p.g.escala, y / p.g.escala)
+}
+
+unsafe extern "system" fn proc_ventana(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+            WM_AVISO => {
+                let aviso = *Box::from_raw(lp.0 as *mut Aviso);
+                con_popup(|p| p.mostrar(aviso, true));
+                return LRESULT(0);
+            }
+            WM_FOCO => {
+                con_popup(|p| p.revisar_foco());
+                return LRESULT(0);
+            }
+            WM_MOUSEMOVE => {
+                con_popup(|p| {
+                    let (x, y) = coords(p, lp);
+                    p.mover_mouse(x, y);
+                });
+                return LRESULT(0);
+            }
+            WM_MOUSELEAVE => {
+                con_popup(|p| {
+                    p.siguiendo_mouse = false;
+                    p.poner_hover(None);
+                });
+                return LRESULT(0);
+            }
+            WM_LBUTTONUP => {
+                con_popup(|p| {
+                    let (x, y) = coords(p, lp);
+                    p.clic(x, y);
+                });
+                return LRESULT(0);
+            }
+            WM_SETCURSOR => {
+                let mut sobre = false;
+                con_popup(|p| sobre = p.hover.is_some());
+                SetCursor(LoadCursorW(None, if sobre { IDC_HAND } else { IDC_ARROW }).unwrap_or_default());
+                return LRESULT(1);
+            }
+            WM_TIMER => {
+                con_popup(|p| p.al_timer(wp.0));
+                return LRESULT(0);
+            }
+            WM_DESTROY => {
+                PostQuitMessage(0);
+                return LRESULT(0);
+            }
+            _ => {}
+        }
+        DefWindowProcW(hwnd, msg, wp, lp)
+    }
+}
+
+/// Toma el mutex de instancia única. Lo devuelve si este proceso queda como el popup.
+fn tomar_mutex() -> Option<HANDLE> {
+    unsafe {
+        let h = CreateMutexW(None, true, w!(r"Local\ClaudeNotifPopup")).ok()?;
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let _ = CloseHandle(h);
+            None
+        } else {
+            Some(h)
+        }
+    }
+}
+
+pub fn correr(inicial: Option<Aviso>) {
+    let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    // Instancia única. Si ya hay otro popup, se le pasa el aviso; si ese se está cerrando, se espera y se toma su lugar.
+    let mutex = Cell::new(None);
+    let datos = inicial.as_ref().and_then(|a| serde_json::to_vec(a).ok());
+    let arranque = arrancar(
+        &|| {
+            mutex.set(tomar_mutex());
+            mutex.get().is_some()
+        },
+        &|| datos.as_ref().is_some_and(|d| super::pipe::enviar(d)),
+        &|ms| std::thread::sleep(std::time::Duration::from_millis(ms)),
+    );
+    match arranque {
+        Arranque::SerPopup => {}
+        Arranque::Reenviado => return,
+        Arranque::Fallo => {
+            if inicial.is_some() {
+                super::registrar_error("popup", "no se pudo entregar el aviso ni tomar el control");
+            }
+            return;
+        }
+    }
+    if let Err(e) = iniciar_y_atender(inicial) {
+        super::registrar_error("arranque del popup", e);
+    }
+}
+
+fn iniciar_y_atender(inicial: Option<Aviso>) -> windows::core::Result<()> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let instancia = GetModuleHandleW(None)?;
+        let clase = WNDCLASSW { lpfnWndProc: Some(proc_ventana), hInstance: instancia.into(), lpszClassName: w!("ClaudeNotifPopup"), ..Default::default() };
+        RegisterClassW(&clase);
+        let hwnd = CreateWindowExW(
+            WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            w!("ClaudeNotifPopup"),
+            w!("Claude Code"),
+            WS_POPUP,
+            0,
+            0,
+            10,
+            10,
+            None,
+            None,
+            instancia,
+            None,
+        )?;
+        VENTANA.store(hwnd.0 as isize, Ordering::Relaxed);
+
+        let escala = GetDpiForWindow(hwnd) as f32 / 96.0;
+        let mut area = RECT::default();
+        let _ = SystemParametersInfoW(SPI_GETWORKAREA, 0, Some((&mut area as *mut RECT).cast()), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
+        let ancho_px = (ANCHO_VENTANA * escala).ceil() as i32;
+        let alto_px = ((ALTO_MAXIMO * escala) as i32).min(area.bottom - area.top);
+        let margen = (4.0 * escala) as i32;
+        let _ = SetWindowPos(hwnd, HWND_TOPMOST, area.right - ancho_px - margen, area.bottom - alto_px - margen, ancho_px, alto_px, SWP_NOACTIVATE);
+
+        let g = Grafica::nueva(hwnd, escala)?;
+        let popup = Popup {
+            hwnd,
+            g,
+            ancho_px,
+            alto_px,
+            alto: alto_px as f32 / escala,
+            tarjetas: vec![],
+            saliendo: vec![],
+            hover: None,
+            siguiendo_mouse: false,
+            siguiente_id: 0,
+            ganchos: vec![],
+            visible: false,
+        };
+        popup.region(None);
+        POPUP.with(|c| *c.borrow_mut() = Some(popup));
+
+        let destino = hwnd.0 as isize;
+        super::pipe::escuchar(move |datos| {
+            let Ok(aviso) = serde_json::from_slice::<Aviso>(&datos) else { return false };
+            let Ok(cerrando) = CERRANDO.lock() else { return false };
+            if *cerrando {
+                return false;
+            }
+            let caja = Box::into_raw(Box::new(aviso));
+            let ok = PostMessageW(HWND(destino as _), WM_AVISO, WPARAM(0), LPARAM(caja as isize)).is_ok();
+            if !ok {
+                drop(Box::from_raw(caja));
+                super::registrar_error("pipe", "no se pudo encolar el aviso en la ventana");
+            }
+            ok
+        });
+        SetTimer(hwnd, T_INACTIVO, INACTIVO_MS, None);
+        if let Some(aviso) = inicial {
+            con_popup(|p| p.mostrar(aviso, true));
+        }
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        Ok(())
+    }
+}

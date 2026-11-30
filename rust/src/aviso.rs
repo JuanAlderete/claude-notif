@@ -1,0 +1,456 @@
+//! Entrada de un hook de Claude Code -> aviso para el popup.
+
+use crate::origen::Origen;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Estado {
+    Termino,
+    Permiso,
+    Pregunta,
+}
+
+impl Estado {
+    pub fn texto(&self) -> &'static str {
+        match self {
+            Estado::Termino => "Terminó",
+            Estado::Permiso => "Te toca · necesita permiso",
+            Estado::Pregunta => "Te hizo una pregunta",
+        }
+    }
+}
+
+/// Un id de sesión que se puede poner en una URL o una línea de comandos sin escapar nada.
+pub fn sesion_valida(s: &str) -> bool {
+    !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Aviso {
+    pub estado: Estado,
+    pub proyecto: String,
+    pub iniciales: String,
+    pub hora: String,
+    pub resumen: String,
+    pub sesion: String,
+    pub cwd: String,
+    /// Carpeta que abre VS Code: la raíz del repo si el chat corre en un worktree de Claude.
+    pub carpeta: String,
+    /// Nombre del worktree de Claude (`.claude/worktrees/<nombre>`), vacío si no hay.
+    pub worktree: String,
+    pub abrir_chat: bool,
+    pub origen: Origen,
+}
+
+pub struct Contexto<'a> {
+    pub entrypoint: Option<&'a str>,
+    pub hora: (u32, u32),
+    pub leer_archivo: &'a dyn Fn(&str) -> Option<String>,
+    /// Dónde vive el chat; lo averigua el hook mirando su propio proceso.
+    pub origen: Origen,
+}
+
+const MAX_RESUMEN: usize = 330; // ~6 líneas de la tarjeta
+
+pub fn construir_aviso(entrada: &Value, ctx: &Contexto) -> Option<Aviso> {
+    let cwd = entrada.get("cwd")?.as_str()?;
+    let texto_de = |k: &str| entrada.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    let (estado, texto) = match entrada.get("hook_event_name").and_then(Value::as_str)? {
+        "Stop" => {
+            let mut t = texto_de("last_assistant_message");
+            if t.is_empty() {
+                t = entrada
+                    .get("transcript_path")
+                    .and_then(Value::as_str)
+                    .and_then(|r| (ctx.leer_archivo)(r))
+                    .map(|crudo| ultimo_texto_del_transcript(&crudo))
+                    .unwrap_or_default();
+            }
+            (if termina_en_pregunta(&t) { Estado::Pregunta } else { Estado::Termino }, t)
+        }
+        "Notification" => match entrada.get("notification_type").and_then(Value::as_str)? {
+            "permission_prompt" => (Estado::Permiso, texto_de("message")),
+            "elicitation_dialog" => (Estado::Pregunta, texto_de("message")),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let (proyecto, carpeta, worktree) = ubicar(cwd);
+    let sesion = texto_de("session_id");
+    Some(Aviso {
+        estado,
+        iniciales: iniciales(&proyecto),
+        proyecto,
+        hora: format!("{:02}:{:02}", ctx.hora.0, ctx.hora.1),
+        resumen: recortar(&limpiar_markdown(&texto)),
+        abrir_chat: ctx.entrypoint == Some("claude-vscode") && sesion_valida(&sesion),
+        sesion,
+        cwd: cwd.to_string(),
+        carpeta,
+        worktree,
+        origen: ctx.origen.clone(),
+    })
+}
+
+fn termina_en_pregunta(texto: &str) -> bool {
+    texto.trim_end_matches(|c: char| c.is_whitespace() || "*_`)\"'»".contains(c)).ends_with('?')
+}
+
+fn texto_de_contenido(contenido: &Value) -> String {
+    match contenido {
+        Value::String(s) => s.clone(),
+        Value::Array(bloques) => bloques
+            .iter()
+            .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+            .filter_map(|b| b.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join(" "),
+        _ => String::new(),
+    }
+}
+
+fn ultimo_texto_del_transcript(crudo: &str) -> String {
+    crudo
+        .lines()
+        .rev()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|l| l.get("type").and_then(Value::as_str) == Some("assistant"))
+        .map(|l| texto_de_contenido(l.pointer("/message/content").unwrap_or(&Value::Null)))
+        .find(|t| !t.trim().is_empty())
+        .unwrap_or_default()
+}
+
+/// Saca la sintaxis markdown sin tocar el contenido: los `_`, `#`, `>` y `*` dentro del texto quedan
+/// (identificadores, "C#", "a > b"). Solo se van marcadores de línea, de énfasis en el borde de una palabra y backticks.
+fn limpiar_markdown(texto: &str) -> String {
+    // Se muestran a lo sumo MAX_RESUMEN caracteres: no hace falta procesar un mensaje enorme entero.
+    let texto: String = texto.chars().take(2000).collect();
+    // [texto](url) -> texto
+    let mut sin_links = String::with_capacity(texto.len());
+    let mut resto = texto.as_str();
+    while let Some(i) = resto.find('[') {
+        let tras = &resto[i + 1..];
+        match tras.find("](").and_then(|j| tras[j + 2..].find(')').map(|k| (j, j + 2 + k))) {
+            Some((j, fin)) => {
+                sin_links.push_str(&resto[..i]);
+                sin_links.push_str(&tras[..j]);
+                resto = &tras[fin + 1..];
+            }
+            None => {
+                sin_links.push_str(&resto[..=i]);
+                resto = tras;
+            }
+        }
+    }
+    sin_links.push_str(resto);
+    sin_links
+        .lines()
+        .map(|l| {
+            let l = l.trim_start();
+            let sin_titulo = l.trim_start_matches('#');
+            let l = if sin_titulo.len() < l.len() && sin_titulo.starts_with(' ') { sin_titulo } else { l };
+            ["- ", "+ ", "* ", "> "].iter().find_map(|m| l.trim_start().strip_prefix(m)).unwrap_or(l)
+        })
+        .flat_map(|l| l.split_whitespace())
+        .map(|p| p.replace('`', "").trim_matches('*').to_string())
+        .filter(|p| !p.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn recortar(texto: &str) -> String {
+    let chars: Vec<char> = texto.chars().collect();
+    if chars.len() <= MAX_RESUMEN {
+        return texto.to_string();
+    }
+    let mut corte = &chars[..MAX_RESUMEN - 1];
+    if let Some(espacio) = corte.iter().rposition(|c| *c == ' ') {
+        if espacio > MAX_RESUMEN - 30 {
+            corte = &corte[..espacio];
+        }
+    }
+    format!("{}…", corte.iter().collect::<String>().trim_end())
+}
+
+fn ultimo_segmento(ruta: &str) -> &str {
+    ruta.split(['\\', '/']).filter(|s| !s.is_empty()).last().unwrap_or(ruta)
+}
+
+/// (proyecto, carpeta para VS Code, worktree). Un chat en `<repo>/.claude/worktrees/<nombre>` es del repo.
+pub fn ubicar(cwd: &str) -> (String, String, String) {
+    const MARCA: &str = "/.claude/worktrees/";
+    let normal = cwd.replace('\\', "/");
+    if let Some(p) = normal.find(MARCA) {
+        let raiz = &cwd[..p]; // mismas posiciones: '\\' y '/' ocupan un byte
+        let repo = ultimo_segmento(raiz);
+        let worktree = normal[p + MARCA.len()..].split('/').next().unwrap_or("");
+        if !repo.is_empty() && !repo.ends_with(':') && !worktree.is_empty() {
+            return (repo.to_string(), raiz.to_string(), worktree.to_string());
+        }
+    }
+    (ultimo_segmento(cwd).to_string(), cwd.to_string(), String::new())
+}
+
+fn iniciales(nombre: &str) -> String {
+    let palabras: Vec<&str> = nombre.split(|c: char| !c.is_alphabetic()).filter(|p| !p.is_empty()).collect();
+    let letras: String = match palabras.as_slice() {
+        [] => String::new(),
+        [una] => una.chars().take(2).collect(),
+        [a, b, ..] => a.chars().take(1).chain(b.chars().take(1)).collect(),
+    };
+    letras.to_uppercase()
+}
+
+// Modos de falla:
+// - Vacío: entrada {} o sin cwd; mensaje vacío; transcript vacío.
+// - Borde: resumen de 220 y 221 caracteres; nombre de una letra; cwd con barra final.
+// - Ausente: sin last_assistant_message (cae al transcript); sin notification_type; sin session_id.
+// - Forma incorrecta: entrada null / string; líneas JSON rotas; content string en vez de array.
+// - Ignorados: idle_prompt, auth_success, eventos que no son Stop/Notification.
+// - Dependencia caída: el transcript no se puede leer -> resumen vacío.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::cell::RefCell;
+
+    fn sin_archivo(_: &str) -> Option<String> {
+        None
+    }
+
+    fn ctx<'a>(leer: &'a dyn Fn(&str) -> Option<String>) -> Contexto<'a> {
+        Contexto { entrypoint: Some("claude-vscode"), hora: (11, 42), leer_archivo: leer, origen: Origen::Vscode }
+    }
+
+    fn base(extra: Value) -> Value {
+        let mut v = json!({ "session_id": "s1", "cwd": "C:/Repos/ordenes" });
+        for (k, val) in extra.as_object().unwrap() {
+            v[k] = val.clone();
+        }
+        v
+    }
+
+    fn stop(mensaje: &str) -> Aviso {
+        construir_aviso(&base(json!({ "hook_event_name": "Stop", "last_assistant_message": mensaje })), &ctx(&sin_archivo)).unwrap()
+    }
+
+    #[test]
+    fn stop_arma_termino_con_la_carpeta_como_proyecto() {
+        let a = construir_aviso(
+            &json!({ "hook_event_name": "Stop", "session_id": "s1", "cwd": "C:\\Repos\\agenda", "last_assistant_message": "Listo, agregué el filtro." }),
+            &ctx(&sin_archivo),
+        )
+        .unwrap();
+        assert_eq!(a.estado, Estado::Termino);
+        assert_eq!(a.proyecto, "agenda");
+        assert_eq!(a.resumen, "Listo, agregué el filtro.");
+        assert_eq!(a.sesion, "s1");
+        assert_eq!(a.cwd, "C:\\Repos\\agenda");
+    }
+
+    #[test]
+    fn cwd_con_barra_final_toma_el_ultimo_segmento() {
+        let a = construir_aviso(
+            &json!({ "hook_event_name": "Stop", "session_id": "s2", "cwd": "C:/Repos/panel-clientes/", "last_assistant_message": "Hecho." }),
+            &ctx(&sin_archivo),
+        )
+        .unwrap();
+        assert_eq!(a.proyecto, "panel-clientes");
+    }
+
+    #[test]
+    fn permission_prompt_es_permiso_y_usa_el_mensaje() {
+        let a = construir_aviso(
+            &base(json!({ "hook_event_name": "Notification", "notification_type": "permission_prompt", "message": "Claude needs your permission to use PowerShell" })),
+            &ctx(&sin_archivo),
+        )
+        .unwrap();
+        assert_eq!(a.estado, Estado::Permiso);
+        assert_eq!(a.resumen, "Claude needs your permission to use PowerShell");
+    }
+
+    #[test]
+    fn elicitation_dialog_es_pregunta() {
+        let a = construir_aviso(
+            &base(json!({ "hook_event_name": "Notification", "notification_type": "elicitation_dialog", "message": "x" })),
+            &ctx(&sin_archivo),
+        )
+        .unwrap();
+        assert_eq!(a.estado, Estado::Pregunta);
+    }
+
+    #[test]
+    fn stop_que_termina_en_pregunta_es_pregunta() {
+        assert_eq!(stop("Encontré 37 bajas. ¿Las incluyo?\n").estado, Estado::Pregunta);
+        assert_eq!(stop("**¿Sigo con el export?**").estado, Estado::Pregunta);
+    }
+
+    #[test]
+    fn notificaciones_sin_aviso_se_ignoran() {
+        for tipo in [json!("idle_prompt"), json!("auth_success"), Value::Null] {
+            let e = base(json!({ "hook_event_name": "Notification", "notification_type": tipo, "message": "x" }));
+            assert_eq!(construir_aviso(&e, &ctx(&sin_archivo)), None, "{tipo}");
+        }
+    }
+
+    #[test]
+    fn otro_evento_se_ignora() {
+        assert_eq!(construir_aviso(&base(json!({ "hook_event_name": "PreToolUse" })), &ctx(&sin_archivo)), None);
+    }
+
+    #[test]
+    fn entrada_invalida_devuelve_none() {
+        for e in [Value::Null, json!("hola"), json!({}), json!({ "hook_event_name": "Stop", "session_id": "s" })] {
+            assert_eq!(construir_aviso(&e, &ctx(&sin_archivo)), None, "{e}");
+        }
+    }
+
+    #[test]
+    fn resumen_sin_markdown_en_una_linea() {
+        assert_eq!(stop("## Listo\n\n- Agregué **el filtro** en `ventas.ts`\n- [Ver](http://x)").resumen, "Listo Agregué el filtro en ventas.ts Ver");
+    }
+
+    #[test]
+    fn el_markdown_no_rompe_identificadores_ni_simbolos() {
+        assert_eq!(stop("Renombré file_name.rs y __init__ en C# con snake_case_name").resumen, "Renombré file_name.rs y __init__ en C# con snake_case_name");
+        assert_eq!(stop("Si a > b entonces a => b; 2*3 = 6 y el issue #42").resumen, "Si a > b entonces a => b; 2*3 = 6 y el issue #42");
+        assert_eq!(stop("> cita\n### Título\n*nota* y **negrita**").resumen, "cita Título nota y negrita");
+    }
+
+    #[test]
+    fn resumen_de_330_queda_entero_y_331_se_corta() {
+        let t = "a".repeat(330);
+        assert_eq!(stop(&t).resumen, t);
+        let r = stop(&"a".repeat(331)).resumen;
+        assert_eq!(r, format!("{}…", "a".repeat(329)));
+        assert_eq!(r.chars().count(), 330);
+    }
+
+    #[test]
+    fn el_corte_respeta_palabras_y_caracteres_multibyte() {
+        assert!(stop(&"palabra ".repeat(60)).resumen.ends_with("palabra…"));
+        let r = stop(&"ñ".repeat(400)).resumen;
+        assert_eq!(r.chars().count(), 330);
+    }
+
+    fn transcript() -> String {
+        [
+            json!({ "type": "user", "message": { "content": "hola" } }).to_string(),
+            json!({ "type": "assistant", "message": { "content": [{ "type": "text", "text": "Primera" }] } }).to_string(),
+            "{roto".to_string(),
+            json!({ "type": "assistant", "message": { "content": [{ "type": "tool_use", "name": "Bash" }] } }).to_string(),
+            json!({ "type": "assistant", "message": { "content": [{ "type": "text", "text": "Última" }, { "type": "text", "text": "respuesta" }] } }).to_string(),
+            String::new(),
+        ]
+        .join("\n")
+    }
+
+    #[test]
+    fn sin_mensaje_toma_el_ultimo_texto_del_transcript() {
+        let leidos = RefCell::new(vec![]);
+        let leer = |p: &str| {
+            leidos.borrow_mut().push(p.to_string());
+            Some(transcript())
+        };
+        let a = construir_aviso(&base(json!({ "hook_event_name": "Stop", "transcript_path": "C:/t.jsonl" })), &ctx(&leer)).unwrap();
+        assert_eq!(*leidos.borrow(), vec!["C:/t.jsonl"]);
+        assert_eq!(a.resumen, "Última respuesta");
+    }
+
+    #[test]
+    fn mensaje_vacio_tambien_cae_al_transcript_y_acepta_content_string() {
+        let leer = |_: &str| Some(transcript());
+        let a = construir_aviso(&base(json!({ "hook_event_name": "Stop", "last_assistant_message": "", "transcript_path": "x" })), &ctx(&leer)).unwrap();
+        assert_eq!(a.resumen, "Última respuesta");
+        let plano = |_: &str| Some(json!({ "type": "assistant", "message": { "content": "Texto plano" } }).to_string());
+        let b = construir_aviso(&base(json!({ "hook_event_name": "Stop", "transcript_path": "x" })), &ctx(&plano)).unwrap();
+        assert_eq!(b.resumen, "Texto plano");
+    }
+
+    #[test]
+    fn transcript_ilegible_o_ausente_deja_resumen_vacio() {
+        let a = construir_aviso(&base(json!({ "hook_event_name": "Stop", "transcript_path": "x" })), &ctx(&sin_archivo)).unwrap();
+        assert_eq!((a.estado, a.resumen.as_str()), (Estado::Termino, ""));
+        let leyo = RefCell::new(false);
+        let leer = |_: &str| {
+            *leyo.borrow_mut() = true;
+            Some(transcript())
+        };
+        let b = construir_aviso(&base(json!({ "hook_event_name": "Stop" })), &ctx(&leer)).unwrap();
+        assert!(!*leyo.borrow());
+        assert_eq!(b.resumen, "");
+    }
+
+    #[test]
+    fn iniciales() {
+        for (cwd, ini) in [("C:/r/panel-clientes", "PC"), ("C:/r/agenda", "AG"), ("C:/r/x", "X"), ("C:/r/mi_app.web", "MA"), ("C:/r/Ordenes2", "OR"), ("C:/r/ñandú api", "ÑA")] {
+            let e = json!({ "hook_event_name": "Stop", "session_id": "s", "cwd": cwd, "last_assistant_message": "ok" });
+            assert_eq!(construir_aviso(&e, &ctx(&sin_archivo)).unwrap().iniciales, ini, "{cwd}");
+        }
+    }
+
+    #[test]
+    fn texto_de_cada_estado() {
+        assert_eq!(Estado::Termino.texto(), "Terminó");
+        assert_eq!(Estado::Permiso.texto(), "Te toca · necesita permiso");
+        assert_eq!(Estado::Pregunta.texto(), "Te hizo una pregunta");
+    }
+
+    fn en(cwd: &str) -> Aviso {
+        construir_aviso(&json!({ "hook_event_name": "Stop", "session_id": "s", "cwd": cwd, "last_assistant_message": "ok" }), &ctx(&sin_archivo)).unwrap()
+    }
+
+    #[test]
+    fn un_worktree_de_claude_se_muestra_con_el_nombre_del_repo() {
+        for cwd in [r"C:\R\pedidos-web\.claude\worktrees\diseno-facturacion", "C:/R/pedidos-web/.claude/worktrees/diseno-facturacion/"] {
+            let a = en(cwd);
+            assert_eq!((a.proyecto.as_str(), a.worktree.as_str(), a.iniciales.as_str()), ("pedidos-web", "diseno-facturacion", "PW"), "{cwd}");
+            assert_eq!(a.carpeta.replace('\\', "/"), "C:/R/pedidos-web", "{cwd}");
+            assert_eq!(a.cwd, cwd);
+        }
+    }
+
+    #[test]
+    fn una_subcarpeta_de_un_worktree_sigue_siendo_ese_worktree() {
+        let a = en("C:/R/ordenes/.claude/worktrees/stock-zona/apps/web");
+        assert_eq!((a.proyecto.as_str(), a.worktree.as_str(), a.carpeta.as_str()), ("ordenes", "stock-zona", "C:/R/ordenes"));
+    }
+
+    #[test]
+    fn una_carpeta_comun_no_tiene_worktree() {
+        let a = en("C:/R/agenda");
+        assert_eq!((a.proyecto.as_str(), a.worktree.as_str(), a.carpeta.as_str()), ("agenda", "", "C:/R/agenda"));
+        let b = en("C:/.claude/worktrees/x");
+        assert_eq!((b.proyecto.as_str(), b.worktree.as_str()), ("x", ""));
+    }
+
+    #[test]
+    fn el_aviso_lleva_el_origen_del_contexto() {
+        for origen in [Origen::Ninguno, Origen::Ventana { hwnd: 77, titulo: "⠂ x".into() }] {
+            let c = Contexto { entrypoint: Some("cli"), hora: (1, 1), leer_archivo: &sin_archivo, origen: origen.clone() };
+            assert_eq!(construir_aviso(&base(json!({ "hook_event_name": "Stop", "last_assistant_message": "ok" })), &c).unwrap().origen, origen);
+        }
+    }
+
+    #[test]
+    fn hora_con_dos_digitos() {
+        let c = Contexto { entrypoint: None, hora: (9, 5), leer_archivo: &sin_archivo, origen: Origen::Vscode };
+        assert_eq!(construir_aviso(&base(json!({ "hook_event_name": "Stop", "last_assistant_message": "ok" })), &c).unwrap().hora, "09:05");
+        assert_eq!(stop("ok").hora, "11:42");
+    }
+
+    #[test]
+    fn abrir_chat_solo_con_extension_y_sesion_valida() {
+        assert!(stop("ok").abrir_chat);
+        for ep in [Some("cli"), None] {
+            let c = Contexto { entrypoint: ep, hora: (1, 1), leer_archivo: &sin_archivo, origen: Origen::Vscode };
+            assert!(!construir_aviso(&base(json!({ "hook_event_name": "Stop", "last_assistant_message": "ok" })), &c).unwrap().abrir_chat);
+        }
+        for sesion in [Value::Null, json!("a&b=c")] {
+            let e = json!({ "hook_event_name": "Stop", "session_id": sesion, "cwd": "C:/r/a", "last_assistant_message": "ok" });
+            assert!(!construir_aviso(&e, &ctx(&sin_archivo)).unwrap().abrir_chat);
+        }
+    }
+}

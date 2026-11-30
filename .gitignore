@@ -1,0 +1,9 @@
+rust/target/
+*.exe
+*.bak
+
+# Proceso de diseño y notas internas
+.impeccable/
+.taste-skill/
+TAREA.md
+PRODUCT.md
