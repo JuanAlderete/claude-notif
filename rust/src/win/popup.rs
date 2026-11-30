@@ -164,7 +164,13 @@ impl Popup {
         }
     }
 
+    /// Muestra el aviso y deja el hook de foco como corresponde (la cola pudo cambiar aunque no haya tarjeta).
     fn mostrar(&mut self, aviso: Aviso, sonar: bool) {
+        self.mostrar_aviso(aviso, sonar);
+        self.sincronizar_foco();
+    }
+
+    fn mostrar_aviso(&mut self, aviso: Aviso, sonar: bool) {
         // El aviso del Notification de un permiso que la tarjeta de PermissionRequest ya cubre: ni tarjeta ni toast.
         let vivas: Vec<&Aviso> = self.tarjetas.iter().map(|t| &t.aviso).collect();
         if notificacion_redundante(&aviso, &vivas) {
@@ -384,7 +390,7 @@ impl Popup {
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
             }
             self.visible = false;
-            self.desenganchar_foco();
+            self.sincronizar_foco();
             self.timer(T_INACTIVO, INACTIVO_MS);
         }
     }
@@ -392,6 +398,8 @@ impl Popup {
     /// Cierre por inactividad, sin perder avisos: con el candado tomado, si ya hay un aviso en la cola se queda;
     /// si no, marca CERRANDO (el pipe deja de confirmar) y recién entonces destruye la ventana.
     fn cerrar_si_inactivo(&mut self) {
+        self.quitar_vistos(); // cubre un evento de foco que se haya perdido
+        self.sincronizar_foco();
         if !self.cola.puede_cerrarse(ahora_ms(), self.tarjetas.len(), self.saliendo.len()) {
             return; // tarjetas a la vista o chats esperando: el atajo tiene que seguir andando
         }
@@ -508,28 +516,36 @@ impl Popup {
             _ => {}
         }
         self.iniciar_salida(id, true);
+        self.sincronizar_foco();
     }
 
     /// El atajo: lleva al próximo chat de la cola. Si su ventana ya no existe se descarta y se prueba el siguiente.
     fn ir_al_siguiente(&mut self) {
-        let Some(e) = self.cola.tomar(ahora_ms(), &super::abrir::destino_vivo, INTENTOS_ATAJO) else { return };
+        self.quitar_vistos(); // los que ya tenés al frente no cuentan: el atajo no te lleva a donde ya estás
+        let Some(e) = self.cola.tomar(ahora_ms(), &super::abrir::destino_vivo, INTENTOS_ATAJO) else {
+            self.sincronizar_foco();
+            return;
+        };
         let tarjetas: Vec<u32> = self.tarjetas.iter().filter(|t| clave_de(&t.aviso) == e.clave).map(|t| t.id).collect();
         for id in tarjetas {
             self.iniciar_salida(id, true);
         }
         ir_al_chat(e.destino);
+        self.sincronizar_foco();
+    }
+
+    /// Los chats de la cola que ya tenés al frente dejan de esperar, tengan tarjeta o no.
+    fn quitar_vistos(&mut self) {
+        self.cola.quitar_vistos(&|e| chat_al_frente_de(&e.destino.origen, &e.proyecto, &e.worktree));
     }
 
     fn revisar_foco(&mut self) {
-        // Los chats de la cola que ya tenés al frente dejan de esperar, tengan tarjeta o no.
-        let vistos: Vec<String> = self.cola.entradas().iter().filter(|e| chat_al_frente_de(&e.destino.origen, &e.proyecto, &e.worktree)).map(|e| e.clave.clone()).collect();
-        for clave in vistos {
-            self.cola.quitar(&clave);
-        }
+        self.quitar_vistos();
         let ids: Vec<u32> = self.tarjetas.iter().filter(|t| chat_al_frente(&t.aviso)).map(|t| t.id).collect();
         for id in ids {
             self.iniciar_salida(id, true);
         }
+        self.sincronizar_foco();
     }
 
     /// Pone un temporizador al vencimiento del pedido de la tarjeta, sin depender de ningún hilo del pipe. Al sonar, si el
@@ -556,7 +572,19 @@ impl Popup {
         }
     }
 
+    /// El hook de foco vive mientras haya una tarjeta a la vista o un chat en la cola.
+    fn sincronizar_foco(&mut self) {
+        if cola::debe_enganchar_foco(self.visible, self.cola.vacia()) {
+            self.enganchar_foco();
+        } else {
+            self.desenganchar_foco();
+        }
+    }
+
     fn enganchar_foco(&mut self) {
+        if !self.ganchos.is_empty() {
+            return;
+        }
         unsafe {
             for ev in [EVENT_SYSTEM_FOREGROUND, EVENT_OBJECT_NAMECHANGE] {
                 let h = SetWinEventHook(ev, ev, None, Some(evento_foco), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);

@@ -32,6 +32,12 @@ pub fn clave(sesion: &str, cwd: &str) -> String {
 pub const ESPERA_MAXIMA_MINUTOS: u64 = 120;
 pub const ESPERA_MAXIMA_MS: u64 = ESPERA_MAXIMA_MINUTOS * 60_000;
 
+/// ¿Hay que escuchar los cambios de ventana al frente? Mientras haya una tarjeta a la vista o un chat en la cola:
+/// las entradas viven más que sus tarjetas y hay que sacarlas cuando vas a ese chat.
+pub fn debe_enganchar_foco(ventana_visible: bool, cola_vacia: bool) -> bool {
+    ventana_visible || !cola_vacia
+}
+
 pub struct Cola {
     entradas: Vec<Entrada>,
     vigencia_termino_ms: u64,
@@ -88,6 +94,13 @@ impl Cola {
         mejor(Clase::Espera).or_else(|| mejor(Clase::Termino))
     }
 
+    /// Saca los chats que `visto` dice que ya tenés al frente. Devuelve cuántos.
+    pub fn quitar_vistos(&mut self, visto: &dyn Fn(&Entrada) -> bool) -> usize {
+        let antes = self.entradas.len();
+        self.entradas.retain(|e| !visto(e));
+        antes - self.entradas.len()
+    }
+
     /// ¿Puede cerrarse el popup? Sin tarjetas, sin tarjetas saliendo y con la cola vacía tras tirar lo vencido.
     pub fn puede_cerrarse(&mut self, ahora_ms: u64, tarjetas: usize, saliendo: usize) -> bool {
         self.purgar(ahora_ms);
@@ -98,6 +111,7 @@ impl Cola {
         self.entradas.is_empty()
     }
 
+    #[cfg(test)]
     pub fn entradas(&self) -> &[Entrada] {
         &self.entradas
     }
@@ -109,6 +123,8 @@ impl Cola {
 // - Empate de hora -> orden de llegada. Reloj hacia atrás -> nada vence.
 // - Vencimiento: justo en el límite ya venció; la espera vence recién a su techo (ESPERA_MAXIMA_MINUTOS), no antes. Vigencia 0 -> el "Terminó" no se encola de hecho.
 // - Destino muerto -> se tira y se prueba el siguiente, hasta un tope. Ninguno vivo -> None.
+// - Chat ya al frente -> quitar_vistos lo saca (antes de elegir el próximo, al cambiar el foco y en cada tic de inactividad).
+// - Hook de foco: activo con tarjeta a la vista o cola con chats; se suelta solo con ambas vacías.
 // - Origen desconocido -> no entra (no hay a dónde llevarte).
 #[cfg(test)]
 mod tests {
@@ -271,6 +287,28 @@ mod tests {
         // con una tarjeta viva no se cierra aunque la cola se haya vaciado
         c.agregar(entrada("e2", Clase::Espera, 0));
         assert!(!c.puede_cerrarse(ESPERA_MAXIMA_MS, 1, 0));
+    }
+
+    #[test]
+    fn el_foco_se_escucha_con_tarjeta_o_con_cola() {
+        assert!(debe_enganchar_foco(true, true));
+        assert!(debe_enganchar_foco(false, false));
+        assert!(debe_enganchar_foco(true, false));
+        assert!(!debe_enganchar_foco(false, true));
+    }
+
+    #[test]
+    fn quitar_vistos_saca_solo_los_que_ya_estas_mirando() {
+        let mut c = Cola::nueva(30 * MIN);
+        c.agregar(entrada("a", Clase::Espera, 1));
+        c.agregar(entrada("b", Clase::Termino, 2));
+        c.agregar(entrada("c", Clase::Espera, 3));
+        assert_eq!(c.quitar_vistos(&|e| e.clave != "b"), 2);
+        assert_eq!(claves(&c), ["b"]);
+        assert_eq!(c.quitar_vistos(&|e| e.clave != "b"), 0); // repetido: nada nuevo
+        assert_eq!(c.quitar_vistos(&|_| true), 1);
+        assert!(c.vacia());
+        assert_eq!(c.quitar_vistos(&|_| true), 0); // vacía
     }
 
     #[test]

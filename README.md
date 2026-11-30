@@ -18,7 +18,7 @@ está esperando, y con un clic te lleva a él, sea un chat de la extensión de V
 - Muestra el proyecto (con sus iniciales en un color fijo), el estado, la hora y un resumen de hasta 6 líneas. Si el
   chat corre en un worktree de Claude (`.claude/worktrees/<nombre>`), muestra el repo y el nombre del worktree.
 - **Clic**: trae al frente la ventana de VS Code del proyecto (y abre esa sesión de la extensión), o la ventana de
-  terminal donde corre el chat. La ✕ cierra la tarjeta.
+  terminal donde corre el chat. La ✕ cierra la tarjeta, pero el chat sigue en la cola hasta que lo visites o venza.
 - **Atajo global** (`Ctrl+Alt+C` por defecto): lleva al próximo chat que te espera, aunque la tarjeta ya se haya ido.
   El orden es primero los chats que esperan una respuesta (permiso o pregunta), el más viejo antes, y después los
   "Terminó" que todavía no viste. Cada pulsación enfoca uno y lo saca de la cola; también sale cuando vas a ese chat
