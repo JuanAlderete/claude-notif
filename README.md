@@ -74,7 +74,7 @@ Claude Code ──hook (stdin JSON)──> claude-notif.exe hook ──named pip
   curvas de animación, la URI del protocolo y la elección de ventana.
 - `src/win/` tiene solo las llamadas a Windows: pipe, popup, dibujo, toast, ventanas, abrir e instalar.
 - El hook nunca rompe a Claude Code: siempre sale con 0. Solo espera en un `PermissionRequest` con botones, hasta
-  `permiso_espera_segundos` (300 por defecto, tope 340; se cambia en `%APPDATA%\claude-notifjustes.json`). Si
+  `permiso_espera_segundos` (300 por defecto, tope 340; se cambia en `%APPDATA%\claude-notif\ajustes.json`). Si
   llega la decisión de la tarjeta, la imprime (`allow`, o `deny` con el mensaje "Rechazado desde la notificación").
   En cualquier otro caso no imprime nada y Claude Code muestra su diálogo normal: tiempo vencido, error, tarjeta
   cerrada con la ✕ o reemplazada por otra del mismo chat, clic en el cuerpo, chat al frente, pantalla completa o
