@@ -10,7 +10,10 @@ está esperando, y con un clic te lleva a él, sea un chat de la extensión de V
   quiere hacer (el comando de Bash, o la ruta del archivo que va a editar) con dos botones, **Permitir** y
   **Rechazar**. Con un clic le contestás a Claude sin cambiar de ventana. El clic en el resto de la tarjeta sigue
   llevándote al chat, y ahí aparece el diálogo de siempre. Las preguntas (`AskUserQuestion`) y los planes
-  (`ExitPlanMode`) no llevan botones: hay que contestarlos en el chat.
+  (`ExitPlanMode`) no llevan botones: hay que contestarlos en el chat (la tarjeta muestra la pregunta o la primera
+  línea del plan). Si la acción no se ve completa en la tarjeta (un comando largo o con varias líneas), solo queda
+  **Rechazar** y un aviso para responder en el chat: nunca se aprueba algo que no se puede leer entero. Los botones
+  ignoran los clics durante los primeros 600 ms, para que un clic apurado no apruebe nada por accidente.
 - Muestra el proyecto (con sus iniciales en un color fijo), el estado, la hora y un resumen de hasta 6 líneas. Si el
   chat corre en un worktree de Claude (`.claude/worktrees/<nombre>`), muestra el repo y el nombre del worktree.
 - **Clic**: trae al frente la ventana de VS Code del proyecto (y abre esa sesión de la extensión), o la ventana de
@@ -81,7 +84,12 @@ Claude Code ──hook (stdin JSON)──> claude-notif.exe hook ──named pip
   bloqueada, popup cerrado. Si ya estás mirando ese chat, ni siquiera espera.
 - El pipe lleva el aviso con un id de pedido. El popup confirma y deja la conexión abierta; cuando la tarjeta se
   resuelve, escribe un byte (permitir, rechazar o sin decisión) y el hook lo lee. Cada pedido se resuelve una sola vez.
-- El aviso `permission_prompt` de `Notification` se ignora: el `PermissionRequest` ya lo cubre y llega antes.
+- El aviso `permission_prompt` de `Notification` sigue funcionando para las instalaciones que no volvieron a correr
+  `instalar` (sin botones). Si la sesión ya tiene una tarjeta del `PermissionRequest`, se descarta y nunca la
+  reemplaza.
+- Una tarjeta con botones no sobrevive al hook que la espera: vence con su plazo, a los 10 s si ningún hook se
+  engancha, o en cuanto el hook desaparece (el popup lo detecta mirando el pipe cada segundo). Todo lo que espera el
+  hook (enganche y decisión) comparte un solo tope de `permiso_espera_segundos`.
 - El protocolo `claude-notif://` se puede invocar desde un navegador, así que solo acepta carpetas locales
   (`C:\...`), nunca rutas de red.
 
