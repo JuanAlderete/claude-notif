@@ -99,10 +99,7 @@ pub fn pedido_para(herramienta: &str, id: u64, espera_segundos: u64, completa: b
 /// ¿La tarjeta puede mostrar la acción entera? No si tiene saltos de línea (al colapsarlos se esconde la estructura)
 /// ni si es más larga de lo que se conserva.
 pub fn accion_completa(herramienta: &str, entrada: Option<&Value>) -> bool {
-    let crudo = texto_crudo(herramienta, entrada).unwrap_or_else(|| match entrada {
-        Some(Value::Object(o)) => format!("{herramienta} {}", Value::Object(o.clone())),
-        _ => String::new(),
-    });
+    let crudo = texto_crudo(herramienta, entrada).or_else(|| entrada_compacta(herramienta, entrada)).unwrap_or_default();
     !crudo.contains(['\n', '\r']) && crudo.chars().count() <= MAX_ACCION
 }
 
@@ -160,9 +157,14 @@ pub fn resumen_accion(herramienta: &str, entrada: Option<&Value>) -> String {
     if let Some(t) = directo.map(|t| en_una_linea(&t)).filter(|t| !t.is_empty()) {
         return t;
     }
+    entrada_compacta(nombre, entrada).map(|t| en_una_linea(&t)).unwrap_or_else(|| nombre.to_string())
+}
+
+/// La herramienta con su entrada en JSON compacto; None si la entrada no es un objeto con algo adentro.
+fn entrada_compacta(nombre: &str, entrada: Option<&Value>) -> Option<String> {
     match entrada {
-        Some(Value::Object(o)) if !o.is_empty() => en_una_linea(&format!("{nombre} {}", Value::Object(o.clone()))),
-        _ => nombre.to_string(),
+        Some(Value::Object(o)) if !o.is_empty() => Some(format!("{nombre} {}", Value::Object(o.clone()))),
+        _ => None,
     }
 }
 

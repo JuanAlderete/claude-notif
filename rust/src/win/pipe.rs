@@ -73,17 +73,11 @@ fn leer_byte(h: HANDLE) -> Option<u8> {
 /// Manda un mensaje al popup y espera su confirmación. false si no hay popup o no lo aceptó.
 pub fn enviar(datos: &[u8]) -> bool {
     let Some(h) = conectar() else { return false };
-    match entregar(h, datos, CONFIRMACION_MAX) {
-        Entrega::Confirmada => {
-            cerrar(h);
-            true
-        }
-        Entrega::Rechazada => {
-            cerrar(h);
-            false
-        }
-        Entrega::Colgada => false,
+    let entrega = entregar(h, datos, CONFIRMACION_MAX);
+    if !matches!(entrega, Entrega::Colgada) {
+        cerrar(h);
     }
+    matches!(entrega, Entrega::Confirmada)
 }
 
 /// Manda un mensaje que pide una decisión y espera como mucho `restante_ms` (confirmación incluida) el byte con la respuesta.

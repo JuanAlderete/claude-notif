@@ -609,6 +609,14 @@ fn con_popup(f: impl FnOnce(&mut Popup)) -> bool {
     })
 }
 
+/// Muestra el aviso. Si el popup no pudo recibirlo, no hay tarjeta que conteste: su pedido queda sin decisión y el hook no espera.
+fn mostrar_o_soltar(aviso: Aviso) {
+    let pedido = aviso.pedido;
+    if !con_popup(|p| p.mostrar(aviso, true)) {
+        resolver(pedido, Decision::SinDecision);
+    }
+}
+
 fn coords(p: &Popup, lp: LPARAM) -> (f32, f32) {
     let x = (lp.0 & 0xFFFF) as i16 as f32;
     let y = ((lp.0 >> 16) & 0xFFFF) as i16 as f32;
@@ -620,11 +628,7 @@ unsafe extern "system" fn proc_ventana(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
         match msg {
             WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
             WM_AVISO => {
-                let aviso = *Box::from_raw(lp.0 as *mut Aviso);
-                let pedido = aviso.pedido;
-                if !con_popup(|p| p.mostrar(aviso, true)) {
-                    resolver(pedido, Decision::SinDecision); // sin tarjeta no hay quién conteste: que el hook no espere
-                }
+                mostrar_o_soltar(*Box::from_raw(lp.0 as *mut Aviso));
                 return LRESULT(0);
             }
             WM_FOCO => {
@@ -801,10 +805,7 @@ fn iniciar_y_atender(inicial: Option<Aviso>) -> windows::core::Result<()> {
         );
         SetTimer(hwnd, T_INACTIVO, INACTIVO_MS, None);
         if let Some(aviso) = inicial {
-            let pedido = aviso.pedido;
-            if !con_popup(|p| p.mostrar(aviso, true)) {
-                resolver(pedido, Decision::SinDecision);
-            }
+            mostrar_o_soltar(aviso);
         }
 
         let mut msg = MSG::default();
