@@ -9,7 +9,7 @@ use crate::arranque::{Arranque, arrancar};
 use crate::botones::{self, Boton};
 use crate::origen::Origen;
 use crate::pendientes::{Estado as EstadoPedido, PENDIENTES, ahora_ms};
-use crate::permiso::{Decision, Mensaje, Pedido, leer_mensaje};
+use crate::permiso::{Decision, Mensaje, Pedido, leer_mensaje, notificacion_redundante};
 use crate::{foco, pila, uri};
 use std::cell::{Cell, RefCell};
 use std::sync::Mutex;
@@ -159,6 +159,11 @@ impl Popup {
     }
 
     fn mostrar(&mut self, aviso: Aviso, sonar: bool) {
+        // El aviso del Notification de un permiso que la tarjeta de PermissionRequest ya cubre: ni tarjeta ni toast.
+        let vivas: Vec<&Aviso> = self.tarjetas.iter().map(|t| &t.aviso).collect();
+        if notificacion_redundante(&aviso, &vivas) {
+            return;
+        }
         if chat_al_frente(&aviso) {
             resolver(aviso.pedido, Decision::SinDecision); // ya lo estás viendo: sale el diálogo normal
             return;

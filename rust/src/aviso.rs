@@ -65,6 +65,9 @@ pub struct Aviso {
     /// El pedido de permiso al que contesta la tarjeta (solo en un PermissionRequest).
     #[serde(default)]
     pub pedido: Option<Pedido>,
+    /// true: viene de una Notification `permission_prompt` (instalaciones sin el hook PermissionRequest): sin pedido ni botones.
+    #[serde(default)]
+    pub desde_notificacion: bool,
 }
 
 impl Aviso {
@@ -113,6 +116,7 @@ pub fn construir_aviso(entrada: &Value, ctx: &Contexto) -> Option<Aviso> {
     let cwd = entrada.get("cwd")?.as_str()?;
     let texto_de = |k: &str| entrada.get(k).and_then(Value::as_str).unwrap_or("").to_string();
     let (mut duracion, mut resultado, mut archivos, mut pedido) = (None, None, None, None);
+    let mut desde_notificacion = false;
     let (estado, texto) = match entrada.get("hook_event_name").and_then(Value::as_str)? {
         "Stop" => {
             let transcript = entrada.get("transcript_path").and_then(Value::as_str).and_then(|r| (ctx.leer_archivo)(r));
@@ -136,7 +140,12 @@ pub fn construir_aviso(entrada: &Value, ctx: &Contexto) -> Option<Aviso> {
             }
         }
         "Notification" => match entrada.get("notification_type").and_then(Value::as_str)? {
-            // Ya lo cubre el PermissionRequest, que llega antes y trae la acción.
+            // Sin el hook PermissionRequest (instalación vieja) es el único aviso de permiso: sin pedido ni botones.
+            // Con él, el popup descarta este si ya hay una tarjeta del PermissionRequest de la sesión.
+            "permission_prompt" => {
+                desde_notificacion = true;
+                (Estado::Permiso, texto_de("message"))
+            }
             "elicitation_dialog" => (Estado::Pregunta, texto_de("message")),
             _ => return None,
         },
@@ -169,6 +178,7 @@ pub fn construir_aviso(entrada: &Value, ctx: &Contexto) -> Option<Aviso> {
         resultado,
         archivos,
         pedido,
+        desde_notificacion,
     })
 }
 
@@ -339,9 +349,35 @@ mod tests {
     }
 
     #[test]
-    fn el_permission_prompt_se_ignora_porque_ya_avisa_el_permission_request() {
+    fn el_permission_prompt_es_un_permiso_sin_pedido_ni_botones_marcado_como_notificacion() {
         let e = base(json!({ "hook_event_name": "Notification", "notification_type": "permission_prompt", "message": "Claude needs your permission to use PowerShell" }));
+        let a = construir_aviso(&e, &ctx(&sin_archivo)).unwrap();
+        assert_eq!((a.estado.clone(), a.resumen.as_str(), a.pedido, a.desde_notificacion), (Estado::Permiso, "Claude needs your permission to use PowerShell", None, true));
+        assert_eq!((a.proyecto.as_str(), a.sesion.as_str()), ("ordenes", "s1"));
+    }
+
+    #[test]
+    fn el_permission_prompt_sin_mensaje_o_sin_cwd_se_comporta() {
+        let e = base(json!({ "hook_event_name": "Notification", "notification_type": "permission_prompt" }));
+        assert_eq!(construir_aviso(&e, &ctx(&sin_archivo)).map(|a| a.resumen), Some(String::new()));
+        let e = json!({ "hook_event_name": "Notification", "notification_type": "permission_prompt", "message": "x" });
         assert_eq!(construir_aviso(&e, &ctx(&sin_archivo)), None);
+    }
+
+    #[test]
+    fn solo_la_notificacion_de_permiso_se_marca_como_notificacion() {
+        assert!(!stop("ok").desde_notificacion);
+        let p = construir_aviso(&permiso("Bash", json!({ "command": "ls" })), &ctx(&sin_archivo)).unwrap();
+        assert!(!p.desde_notificacion);
+        let q = construir_aviso(&base(json!({ "hook_event_name": "Notification", "notification_type": "elicitation_dialog", "message": "x" })), &ctx(&sin_archivo)).unwrap();
+        assert!(!q.desde_notificacion);
+    }
+
+    #[test]
+    fn un_aviso_viejo_sin_desde_notificacion_igual_se_lee() {
+        let mut v = serde_json::to_value(stop("ok")).unwrap();
+        v.as_object_mut().unwrap().remove("desde_notificacion");
+        assert!(!serde_json::from_value::<Aviso>(v).unwrap().desde_notificacion);
     }
 
     fn permiso(herramienta: &str, entrada: Value) -> Value {

@@ -166,6 +166,14 @@ pub fn resumen_accion(herramienta: &str, entrada: Option<&Value>) -> String {
     }
 }
 
+/// Un aviso de Notification `permission_prompt` sobra si la sesión ya tiene una tarjeta de PermissionRequest (la que lleva
+/// la acción y los botones): ni la reemplaza ni suma otra.
+pub fn notificacion_redundante(aviso: &Aviso, tarjetas_vivas: &[&Aviso]) -> bool {
+    aviso.desde_notificacion
+        && !aviso.sesion.is_empty()
+        && tarjetas_vivas.iter().any(|t| t.sesion == aviso.sesion && t.pedido.is_some() && !t.desde_notificacion)
+}
+
 /// Corre `f` en un hilo y espera como mucho `limite`. None si no terminó a tiempo (el hilo queda; el proceso lo cierra al salir).
 pub fn con_limite<T: Send + 'static>(limite: Duration, f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
     let (tx, rx) = std::sync::mpsc::channel();
@@ -382,6 +390,44 @@ segunda" });
         assert!(!permitir_visible(false, 7, 6));
     }
 
+    fn aviso_de(sesion: &str, pedido: Option<Pedido>, desde_notificacion: bool) -> Aviso {
+        let mut a = serde_json::from_value::<Aviso>(json!({
+            "estado": "permiso", "proyecto": "p", "iniciales": "P", "hora": "11:42", "resumen": "x", "sesion": sesion, "cwd": "C:/r/p",
+            "carpeta": "C:/r/p", "worktree": "", "abrir_chat": false, "origen": "ninguno"
+        }))
+        .unwrap();
+        a.pedido = pedido;
+        a.desde_notificacion = desde_notificacion;
+        a
+    }
+
+    #[test]
+    fn la_notificacion_sobra_si_la_sesion_ya_tiene_una_tarjeta_de_permission_request() {
+        let pedido = Some(Pedido { id: 1, botones: true, completa: true, espera_segundos: 300 });
+        let sin_botones = Some(Pedido { id: 2, botones: false, completa: true, espera_segundos: 300 });
+        let notificacion = aviso_de("s1", None, true);
+        assert!(notificacion_redundante(&notificacion, &[&aviso_de("s1", pedido, false)]));
+        assert!(notificacion_redundante(&notificacion, &[&aviso_de("s9", pedido, false), &aviso_de("s1", sin_botones, false)]));
+    }
+
+    #[test]
+    fn la_notificacion_se_muestra_si_no_hay_tarjeta_de_permiso_de_su_sesion() {
+        let pedido = Some(Pedido { id: 1, botones: true, completa: true, espera_segundos: 300 });
+        let notificacion = aviso_de("s1", None, true);
+        assert!(!notificacion_redundante(&notificacion, &[]));
+        assert!(!notificacion_redundante(&notificacion, &[&aviso_de("s2", pedido, false)]), "otra sesión");
+        assert!(!notificacion_redundante(&notificacion, &[&aviso_de("s1", None, false)]), "un Terminó de la misma sesión no cubre el permiso");
+        assert!(!notificacion_redundante(&notificacion, &[&aviso_de("s1", None, true)]), "otra notificación tampoco");
+    }
+
+    #[test]
+    fn solo_las_notificaciones_y_con_sesion_pueden_sobrar() {
+        let pedido = Some(Pedido { id: 1, botones: true, completa: true, espera_segundos: 300 });
+        let viva = aviso_de("s1", pedido, false);
+        assert!(!notificacion_redundante(&aviso_de("s1", pedido, false), &[&viva]), "un PermissionRequest nunca sobra");
+        assert!(!notificacion_redundante(&aviso_de("", None, true), &[&aviso_de("", pedido, false)]), "sin sesión no se puede emparejar");
+    }
+
     #[test]
     fn con_limite_devuelve_el_resultado_si_llega_a_tiempo() {
         assert_eq!(con_limite(Duration::from_secs(5), || 42), Some(42));
@@ -428,6 +474,7 @@ segunda" });
             resultado: None,
             archivos: None,
             pedido: Some(Pedido { id: 5, botones: true, completa: true, espera_segundos: 300 }),
+            desde_notificacion: false,
         };
         let json = serde_json::to_vec(&aviso).unwrap();
         assert_eq!(leer_mensaje(&json), Some(Mensaje::Aviso(Box::new(aviso))));

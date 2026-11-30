@@ -60,6 +60,7 @@ fn decidir(aviso: &Aviso, pedido: &Pedido, p: &dyn Puertos) -> Decision {
 // - PermissionRequest con botones: popup vivo -> espera su decisión; sin popup -> lo lanza y se engancha; sin popup y
 //   sin poder lanzarlo, sin respuesta, con respuesta rota o vencida -> SinDecision (el diálogo normal de Claude Code).
 // - PermissionRequest sin botones (preguntas, planes, espera 0) y el resto de los eventos: no esperan nada.
+// - Notification permission_prompt (instalaciones sin el hook nuevo): avisa sin pedido ni botones y no espera.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -234,11 +235,16 @@ mod tests {
     }
 
     #[test]
-    fn el_permission_prompt_de_notification_no_avisa_ni_espera() {
-        let f = Falso::nuevo(true, true);
+    fn el_permission_prompt_de_notification_avisa_pero_no_espera() {
         let crudo = r#"{"hook_event_name":"Notification","notification_type":"permission_prompt","message":"x","cwd":"C:/r/a"}"#;
-        assert_eq!(procesar(crudo, &ctx(), &f), Resultado::Ignorado);
-        assert_eq!((f.envios.get(), f.pedidos.borrow().len(), f.lanzados.borrow().len()), (0, 0, 0));
+        let f = Falso::nuevo(true, true);
+        assert_eq!(procesar(crudo, &ctx(), &f), Resultado::Enviado);
+        assert_eq!((f.envios.get(), f.pedidos.borrow().len(), f.lanzados.borrow().len()), (1, 0, 0));
+        let f = Falso::nuevo(false, true);
+        assert_eq!(procesar(crudo, &ctx(), &f), Resultado::Lanzado);
+        let lanzados = f.lanzados.borrow();
+        assert_eq!((lanzados[0].desde_notificacion, lanzados[0].pedido), (true, None));
+        assert_eq!(f.esperados.borrow().len(), 0);
     }
 
     #[test]
