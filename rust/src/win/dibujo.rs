@@ -25,6 +25,8 @@ const TEXTO_X: f32 = 61.0;
 const TEXTO_ANCHO: f32 = ANCHO - TEXTO_X - 14.0;
 const LINEA: f32 = 18.0;
 const MAX_LINEAS: u32 = 6;
+const PUNTO: f32 = 4.0; // radio del punto de resultado
+const PUNTO_HUECO: f32 = 2.0 * PUNTO + 6.0; // lo que corre el texto del estado
 
 pub struct Grafica {
     pub dcomp: IDCompositionDesktopDevice,
@@ -155,7 +157,8 @@ impl Grafica {
             hora.GetMetrics(&mut m)?;
             let ancho_hora = m.widthIncludingTrailingWhitespace;
             let proyecto = self.texto(&aviso.proyecto, &f_titulo, TEXTO_ANCHO - ancho_hora - 8.0, LINEA, true)?;
-            let estado = self.texto(&estado_txt, &f_estado, TEXTO_ANCHO, LINEA, true)?;
+            let corrimiento = if aviso.resultado.is_some() { PUNTO_HUECO } else { 0.0 };
+            let estado = self.texto(&estado_txt, &f_estado, TEXTO_ANCHO - corrimiento, LINEA, true)?;
             let resumen = self.texto(&aviso.resumen, &f_cuerpo, TEXTO_ANCHO, LINEA * MAX_LINEAS as f32, false)?;
             resumen.GetMetrics(&mut m)?;
             let alto_resumen = if aviso.resumen.is_empty() { 0.0 } else { (m.lineCount.min(MAX_LINEAS) as f32) * LINEA };
@@ -220,7 +223,11 @@ impl Grafica {
                 let principal = pincel(color(TEXTO, 1.0))?;
                 dc.DrawTextLayout(D2D_POINT_2F { x: tx, y: MARGEN + 12.0 }, &proyecto, &principal, D2D1_DRAW_TEXT_OPTIONS_CLIP);
                 dc.DrawTextLayout(D2D_POINT_2F { x: tx + TEXTO_ANCHO - ancho_hora, y: MARGEN + 12.5 }, &hora, &pincel(c_hora)?, D2D1_DRAW_TEXT_OPTIONS_NONE);
-                dc.DrawTextLayout(D2D_POINT_2F { x: tx, y: MARGEN + 12.0 + LINEA + 1.0 }, &estado, &principal, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                if let Some(r) = aviso.resultado {
+                    let centro = D2D_POINT_2F { x: tx + PUNTO, y: MARGEN + 12.0 + LINEA + 1.0 + LINEA / 2.0 };
+                    dc.FillEllipse(&D2D1_ELLIPSE { point: centro, radiusX: PUNTO, radiusY: PUNTO }, &pincel(color(color::resultado(r), 1.0))?);
+                }
+                dc.DrawTextLayout(D2D_POINT_2F { x: tx + corrimiento, y: MARGEN + 12.0 + LINEA + 1.0 }, &estado, &principal, D2D1_DRAW_TEXT_OPTIONS_CLIP);
                 if alto_resumen > 0.0 {
                     dc.DrawTextLayout(D2D_POINT_2F { x: tx, y: MARGEN + y_resumen }, &resumen, &pincel(c_secundario)?, D2D1_DRAW_TEXT_OPTIONS_CLIP);
                 }

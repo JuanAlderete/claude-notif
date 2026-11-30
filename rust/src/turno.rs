@@ -1,6 +1,7 @@
 //! Duración de un turno: desde el último pedido real de la persona hasta ahora, leída del transcript.
 
 use serde_json::Value;
+use std::collections::HashSet;
 
 fn bisiesto(a: i64) -> bool {
     a % 4 == 0 && (a % 100 != 0 || a % 400 == 0)
@@ -70,15 +71,55 @@ fn es_pedido(linea: &Value) -> bool {
     }
 }
 
+/// Las líneas del transcript que se pueden leer, en orden.
+fn lineas_validas(transcript: &str) -> impl DoubleEndedIterator<Item = Value> + '_ {
+    transcript.trim_start_matches('\u{feff}').lines().filter_map(|l| serde_json::from_str::<Value>(l).ok())
+}
+
 /// Instante (ms) del último pedido real de la persona en el transcript JSONL.
 pub fn inicio_del_turno(transcript: &str) -> Option<i64> {
-    transcript
-        .trim_start_matches('\u{feff}')
-        .lines()
+    lineas_validas(transcript)
         .rev()
-        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
         .find(es_pedido)
         .and_then(|l| parsear_iso_utc(l.get("timestamp")?.as_str()?))
+}
+
+/// Cómo terminó el turno actual, según el transcript.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ResumenTurno {
+    /// El último `tool_result` del turno vino con `is_error: true`.
+    pub fallo: bool,
+    /// Archivos distintos que el turno editó o escribió.
+    pub archivos: usize,
+}
+
+/// Resumen del turno en curso, o None si no se encuentra el pedido que lo abrió (el que llama avisa igual).
+pub fn resumen_del_turno(transcript: &str) -> Option<ResumenTurno> {
+    let lineas: Vec<Value> = lineas_validas(transcript).collect();
+    let desde = lineas.iter().rposition(es_pedido)? + 1;
+    let mut fallo = false;
+    let mut rutas = HashSet::new();
+    for linea in lineas[desde..].iter().filter(|l| l.get("isSidechain").and_then(Value::as_bool) != Some(true)) {
+        let Some(bloques) = linea.pointer("/message/content").and_then(Value::as_array) else { continue };
+        for bloque in bloques {
+            match bloque.get("type").and_then(Value::as_str) {
+                Some("tool_result") => fallo = bloque.get("is_error").and_then(Value::as_bool) == Some(true),
+                Some("tool_use") => rutas.extend(ruta_editada(bloque)),
+                _ => {}
+            }
+        }
+    }
+    Some(ResumenTurno { fallo, archivos: rutas.len() })
+}
+
+/// La ruta que un `tool_use` de edición toca, sin espacios en los bordes. Nada si no edita o no trae ruta.
+fn ruta_editada(bloque: &Value) -> Option<String> {
+    if !matches!(bloque.get("name").and_then(Value::as_str)?, "Edit" | "Write" | "MultiEdit" | "NotebookEdit") {
+        return None;
+    }
+    let entrada = bloque.get("input")?;
+    let ruta = ["file_path", "notebook_path"].iter().find_map(|k| entrada.get(k)?.as_str())?.trim();
+    (!ruta.is_empty()).then(|| ruta.to_string())
 }
 
 /// Segundos de turno, o None si no se puede saber (el que llama avisa igual).
@@ -279,6 +320,129 @@ mod tests {
         assert_eq!(duracion_segundos(&t, T0 - 1), None);
         assert_eq!(duracion_segundos("", T0), None);
         assert_eq!(duracion_segundos(&t, i64::MIN), None);
+    }
+
+    // --- resumen del turno ---
+
+    fn uso(nombre: &str, input: Value) -> String {
+        json!({ "type": "assistant", "message": { "content": [{ "type": "tool_use", "id": "t", "name": nombre, "input": input }] } }).to_string()
+    }
+    fn edita(ruta: &str) -> String {
+        uso("Edit", json!({ "file_path": ruta, "old_string": "a", "new_string": "b" }))
+    }
+    fn res(error: Option<bool>) -> String {
+        let mut b = json!({ "type": "tool_result", "tool_use_id": "t", "content": "x" });
+        if let Some(e) = error {
+            b["is_error"] = json!(e);
+        }
+        json!({ "type": "user", "message": { "content": [b] } }).to_string()
+    }
+    fn turno_con(lineas: &[String]) -> String {
+        let mut t = vec![user(json!("pedido"), "2026-11-30T14:03:12Z")];
+        t.extend_from_slice(lineas);
+        unir(&t)
+    }
+    fn resumen(lineas: &[String]) -> (bool, usize) {
+        let r = resumen_del_turno(&turno_con(lineas)).expect("hay pedido");
+        (r.fallo, r.archivos)
+    }
+
+    #[test]
+    fn un_turno_sin_herramientas_no_fallo_ni_toco_archivos() {
+        assert_eq!(resumen(&[asistente("2026-11-30T14:03:20Z")]), (false, 0));
+        assert_eq!(resumen(&[]), (false, 0));
+    }
+
+    #[test]
+    fn el_ultimo_tool_result_decide_si_fallo() {
+        assert_eq!(resumen(&[uso("Bash", json!({})), res(Some(true)), uso("Bash", json!({})), res(Some(false))]).0, false);
+        assert_eq!(resumen(&[uso("Bash", json!({})), res(Some(false)), uso("Bash", json!({})), res(Some(true))]).0, true);
+        assert_eq!(resumen(&[res(Some(true))]).0, true);
+        assert_eq!(resumen(&[res(Some(false))]).0, false);
+    }
+
+    #[test]
+    fn un_tool_result_sin_is_error_o_con_is_error_raro_no_es_fallo() {
+        assert_eq!(resumen(&[res(Some(true)), res(None)]).0, false);
+        let raro = json!({ "type": "user", "message": { "content": [{ "type": "tool_result", "is_error": "true" }] } }).to_string();
+        assert_eq!(resumen(&[res(Some(true)), raro]).0, false);
+    }
+
+    #[test]
+    fn en_un_mismo_mensaje_cuenta_el_ultimo_bloque_tool_result() {
+        let dos = json!({ "type": "user", "message": { "content": [
+            { "type": "tool_result", "is_error": true }, { "type": "tool_result", "is_error": false } ] } }).to_string();
+        assert_eq!(resumen(&[dos]).0, false);
+    }
+
+    #[test]
+    fn cuenta_archivos_distintos_de_las_herramientas_de_edicion() {
+        let ls = [edita("/r/a.rs"), uso("Write", json!({ "file_path": "/r/b.rs", "content": "x" })),
+            uso("MultiEdit", json!({ "file_path": "/r/c.rs", "edits": [] })), uso("NotebookEdit", json!({ "notebook_path": "/r/d.ipynb" }))];
+        assert_eq!(resumen(&ls).1, 4);
+        assert_eq!(resumen(&[edita("/r/a.rs"), edita("/r/b.rs")]).1, 2);
+    }
+
+    #[test]
+    fn el_mismo_archivo_editado_muchas_veces_cuenta_uno() {
+        assert_eq!(resumen(&[edita("/r/a.rs"), edita("/r/a.rs"), uso("Write", json!({ "file_path": "/r/a.rs" })), edita(" /r/a.rs ")]).1, 1);
+    }
+
+    #[test]
+    fn rutas_con_espacios_y_distintas_son_distintas() {
+        assert_eq!(resumen(&[edita("C:/Mis Proyectos/a b.rs"), edita("C:/Mis Proyectos/a b.rs"), edita("C:/Mis Proyectos/a  b.rs")]).1, 2);
+    }
+
+    #[test]
+    fn las_herramientas_que_no_editan_no_cuentan() {
+        assert_eq!(resumen(&[uso("Read", json!({ "file_path": "/r/a.rs" })), uso("Bash", json!({ "command": "ls" })), uso("Grep", json!({}))]).1, 0);
+    }
+
+    #[test]
+    fn una_edicion_sin_ruta_o_con_ruta_rara_no_cuenta() {
+        let ls = [uso("Edit", json!({})), uso("Edit", json!({ "file_path": 5 })), uso("Edit", json!({ "file_path": "  " })),
+            uso("Edit", json!({ "file_path": null })), uso("Edit", Value::Null), edita("/r/ok.rs")];
+        assert_eq!(resumen(&ls).1, 1);
+    }
+
+    #[test]
+    fn las_llamadas_de_sidechain_se_ignoran() {
+        let lateral_uso = json!({ "type": "assistant", "isSidechain": true, "message": { "content": [
+            { "type": "tool_use", "name": "Edit", "input": { "file_path": "/r/sub.rs" } }] } }).to_string();
+        let lateral_res = json!({ "type": "user", "isSidechain": true, "message": { "content": [
+            { "type": "tool_result", "is_error": true }] } }).to_string();
+        assert_eq!(resumen(&[edita("/r/a.rs"), res(Some(false)), lateral_uso, lateral_res]), (false, 1));
+    }
+
+    #[test]
+    fn lo_anterior_al_pedido_del_turno_no_cuenta() {
+        let t = unir(&[
+            user(json!("viejo"), "2026-11-30T13:00:00Z"), edita("/r/viejo.rs"), res(Some(true)),
+            user(json!("nuevo"), "2026-11-30T14:03:12Z"), edita("/r/nuevo.rs"),
+        ]);
+        let r = resumen_del_turno(&t).unwrap();
+        assert_eq!((r.fallo, r.archivos), (false, 1));
+    }
+
+    #[test]
+    fn el_texto_inyectado_a_mitad_del_turno_no_corta_el_turno() {
+        let skill = json!({ "type": "user", "isMeta": true, "message": { "content": [{ "type": "text", "text": "Base directory" }] } }).to_string();
+        assert_eq!(resumen(&[edita("/r/a.rs"), skill, edita("/r/b.rs")]).1, 2);
+    }
+
+    #[test]
+    fn lineas_rotas_o_ajenas_no_rompen_el_resumen() {
+        let ls = ["{roto".to_string(), String::new(), "null".into(), json!({ "type": "summary" }).to_string(), edita("/r/a.rs"),
+            json!({ "type": "assistant", "message": { "content": "texto suelto" } }).to_string(),
+            json!({ "type": "assistant", "message": { "content": [5, null, { "type": "tool_use" }] } }).to_string()];
+        assert_eq!(resumen(&ls), (false, 1));
+    }
+
+    #[test]
+    fn sin_pedido_el_resumen_es_desconocido() {
+        assert_eq!(resumen_del_turno(""), None);
+        assert_eq!(resumen_del_turno(&unir(&[edita("/r/a.rs"), res(Some(true))])), None);
+        assert_eq!(resumen_del_turno("{roto"), None);
     }
 
     #[test]

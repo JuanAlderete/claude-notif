@@ -1,5 +1,7 @@
 //! Colores de la tarjeta a partir del énfasis de Windows.
 
+use crate::aviso::Resultado;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rgb(pub u8, pub u8, pub u8);
 
@@ -55,6 +57,15 @@ pub fn texto_secundario(fondo: Rgb) -> Rgb {
     mezclar(TEXTO_SECUNDARIO, fondo, 0.80)
 }
 
+/// Color del punto de resultado: verde ok, ámbar pregunta, rojo fallo.
+pub fn resultado(r: Resultado) -> Rgb {
+    match r {
+        Resultado::Ok => Rgb(0x3C, 0xD0, 0x70),
+        Resultado::Pregunta => Rgb(0xFF, 0xC8, 0x3D),
+        Resultado::Fallo => Rgb(0xFF, 0x5C, 0x5C),
+    }
+}
+
 pub fn tono(c: Rgb) -> Option<f64> {
     let (r, g, b) = (c.0 as f64 / 255.0, c.1 as f64 / 255.0, c.2 as f64 / 255.0);
     let (max, min) = (r.max(g).max(b), r.min(g).min(b));
@@ -90,6 +101,18 @@ pub fn monograma(proyecto: &str, enfasis: Rgb) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cada_resultado_tiene_su_color_y_se_ve_sobre_la_tarjeta() {
+        let [ok, pregunta, fallo] = [Resultado::Ok, Resultado::Pregunta, Resultado::Fallo].map(resultado);
+        assert!(ok != pregunta && pregunta != fallo && ok != fallo);
+        assert!(ok.1 > ok.0 && ok.1 > ok.2, "el ok es verde");
+        assert!(fallo.0 > fallo.1 && fallo.0 > fallo.2, "el fallo es rojo");
+        assert!(pregunta.0 > pregunta.2 && pregunta.1 > pregunta.2, "la pregunta es ámbar");
+        for c in [ok, pregunta, fallo] {
+            assert!(contraste(c, GRIS_TARJETA) >= 3.0, "{c:?}");
+        }
+    }
 
     #[test]
     fn mezcla_en_los_extremos_y_al_30() {
