@@ -22,6 +22,8 @@ struct Entrada {
     id: u64,
     sesion: String,
     vence_ms: u64,
+    /// Hasta cuándo puede seguir sin que un hook se enganche; None: ya hay hook (o nunca hizo falta).
+    enganche_hasta_ms: Option<u64>,
     decision: Option<Decision>,
 }
 
@@ -39,7 +41,26 @@ impl Registro {
     pub fn registrar(&mut self, id: u64, sesion: &str, ahora_ms: u64, espera_ms: u64) {
         self.purgar(ahora_ms);
         self.entradas.retain(|e| e.id != id);
-        self.entradas.push(Entrada { id, sesion: sesion.to_string(), vence_ms: ahora_ms.saturating_add(espera_ms), decision: None });
+        self.entradas.push(Entrada { id, sesion: sesion.to_string(), vence_ms: ahora_ms.saturating_add(espera_ms), enganche_hasta_ms: None, decision: None });
+    }
+
+    /// Como `registrar`, pero si ningún hook se engancha antes de `ventana_ms` el pedido vence (la tarjeta no tiene a quién contestar).
+    pub fn registrar_sin_enganche(&mut self, id: u64, sesion: &str, ahora_ms: u64, espera_ms: u64, ventana_ms: u64) {
+        self.registrar(id, sesion, ahora_ms, espera_ms);
+        if let Some(e) = self.entradas.iter_mut().find(|e| e.id == id) {
+            e.enganche_hasta_ms = Some(ahora_ms.saturating_add(ventana_ms));
+        }
+    }
+
+    /// Un hook se enganchó al pedido: ya no corre la ventana de enganche. false si no estaba pendiente.
+    pub fn enganchar(&mut self, id: u64) -> bool {
+        match self.entradas.iter_mut().find(|e| e.id == id && e.decision.is_none()) {
+            Some(e) => {
+                e.enganche_hasta_ms = None;
+                true
+            }
+            None => false,
+        }
     }
 
     /// Resuelve si seguía pendiente. true solo para la primera decisión.
@@ -76,8 +97,10 @@ impl Registro {
         match self.entradas.iter().find(|e| e.id == id) {
             None => Estado::Desconocido,
             Some(Entrada { decision: Some(d), .. }) => Estado::Resuelto(*d),
-            Some(e) if ahora_ms >= e.vence_ms => Estado::Vencido,
-            Some(e) => Estado::Pendiente(e.vence_ms),
+            Some(e) => {
+                let vence = e.enganche_hasta_ms.map_or(e.vence_ms, |h| h.min(e.vence_ms));
+                if ahora_ms >= vence { Estado::Vencido } else { Estado::Pendiente(vence) }
+            }
         }
     }
 
@@ -143,27 +166,65 @@ impl Pendientes {
         n
     }
 
-    /// Bloquea hasta que el pedido se resuelva, venza o se sepa que no existe.
-    pub fn esperar(&self, id: u64) -> Esperado {
+    /// Como `registrar`, para una tarjeta que nació con el popup: el hook se engancha después, y si no lo hace en `enganche_ms` vence.
+    pub fn registrar_inicial(&self, id: u64, sesion: &str, espera_ms: u64, enganche_ms: u64) {
+        {
+            let mut r = self.registro();
+            if !sesion.is_empty() {
+                r.resolver_sesion(sesion, id, Decision::SinDecision);
+            }
+            r.registrar_sin_enganche(id, sesion, ahora_ms(), espera_ms, enganche_ms);
+        }
+        self.cambio.notify_all();
+    }
+
+    /// Lo que ve la interfaz: el estado del pedido. Si ya venció, queda resuelto sin decisión.
+    pub fn vigilar(&self, id: u64) -> Estado {
         let mut registro = self.registro();
+        let estado = registro.consultar(id, ahora_ms());
+        if estado == Estado::Vencido {
+            registro.resolver(id, Decision::SinDecision);
+            drop(registro);
+            self.cambio.notify_all();
+        }
+        estado
+    }
+
+    /// Espera hasta `rebanada`: Some si el pedido se resolvió, venció o no existe; None si sigue pendiente. Engancha el pedido.
+    pub fn esperar_rebanada(&self, id: u64, rebanada: Duration) -> Option<Esperado> {
+        let limite = ahora_ms().saturating_add(u64::try_from(rebanada.as_millis()).unwrap_or(u64::MAX));
+        let mut registro = self.registro();
+        registro.enganchar(id);
         loop {
             let ahora = ahora_ms();
             match registro.consultar(id, ahora) {
-                Estado::Resuelto(d) => return Esperado::Decision(d),
-                Estado::Desconocido => return Esperado::Desconocido,
+                Estado::Resuelto(d) => return Some(Esperado::Decision(d)),
+                Estado::Desconocido => return Some(Esperado::Desconocido),
                 Estado::Vencido => {
                     registro.resolver(id, Decision::SinDecision);
                     self.cambio.notify_all();
-                    return Esperado::Vencido;
+                    return Some(Esperado::Vencido);
                 }
                 Estado::Pendiente(vence) => {
-                    let resto = Duration::from_millis(vence.saturating_sub(ahora));
+                    if ahora >= limite {
+                        return None;
+                    }
+                    let resto = Duration::from_millis(vence.min(limite) - ahora);
                     registro = self.cambio.wait_timeout(registro, resto).unwrap_or_else(|e| e.into_inner()).0;
                 }
             }
         }
     }
 
+    /// Bloquea hasta que el pedido se resuelva, venza o se sepa que no existe.
+    #[cfg(test)]
+    pub fn esperar(&self, id: u64) -> Esperado {
+        loop {
+            if let Some(e) = self.esperar_rebanada(id, Duration::from_secs(3600)) {
+                return e;
+            }
+        }
+    }
 }
 
 /// El registro del proceso del popup.
@@ -174,6 +235,7 @@ pub static PENDIENTES: Pendientes = Pendientes::nuevo();
 // - Cierre del popup: resolver_todo deja todo resuelto y no pisa lo ya decidido.
 // - Reemplazo por sesión: resuelve los viejos de esa sesión, nunca el nuevo ni los de otra sesión.
 // - Vencimiento: un pedido sin decidir pasado su plazo es Vencido; lo resuelto se conserva un rato y después se purga.
+// - Sin enganche: un pedido nacido con el popup vence si ningún hook se engancha en la ventana; la interfaz lo ve vencer sin hilos del pipe.
 // - Espera concurrente: la decisión llega desde otro hilo; vencer despierta a quien espera; id desconocido no bloquea.
 #[cfg(test)]
 mod tests {
@@ -322,6 +384,112 @@ mod tests {
         for h in hilos {
             assert_eq!(h.join().unwrap(), Esperado::Decision(Decision::SinDecision));
         }
+    }
+
+    #[test]
+    fn sin_enganche_el_pedido_vence_en_la_ventana() {
+        let mut r = Registro::nuevo();
+        r.registrar_sin_enganche(1, "a", 1_000, 300_000, 10_000);
+        assert_eq!(r.consultar(1, 10_999), Estado::Pendiente(11_000));
+        assert_eq!(r.consultar(1, 11_000), Estado::Vencido);
+        assert_eq!(r.consultar(1, 200_000), Estado::Vencido);
+    }
+
+    #[test]
+    fn al_engancharse_vale_el_plazo_completo() {
+        let mut r = Registro::nuevo();
+        r.registrar_sin_enganche(1, "a", 1_000, 300_000, 10_000);
+        assert!(r.enganchar(1));
+        assert_eq!(r.consultar(1, 11_000), Estado::Pendiente(301_000));
+        assert_eq!(r.consultar(1, 301_000), Estado::Vencido);
+    }
+
+    #[test]
+    fn la_ventana_no_alarga_un_plazo_mas_corto() {
+        let mut r = Registro::nuevo();
+        r.registrar_sin_enganche(1, "a", 1_000, 5_000, 10_000);
+        assert_eq!(r.consultar(1, 1_000), Estado::Pendiente(6_000));
+        assert_eq!(r.consultar(1, 6_000), Estado::Vencido);
+    }
+
+    #[test]
+    fn enganchar_algo_resuelto_o_desconocido_no_hace_nada() {
+        let mut r = Registro::nuevo();
+        r.registrar_sin_enganche(1, "a", 1_000, 300_000, 10_000);
+        r.resolver(1, Decision::Rechazar);
+        assert!(!r.enganchar(1));
+        assert!(!r.enganchar(9));
+        assert_eq!(r.consultar(1, 50_000), Estado::Resuelto(Decision::Rechazar));
+    }
+
+    #[test]
+    fn un_pedido_normal_no_tiene_ventana_de_enganche() {
+        let r = con(&[(1, "a")]);
+        assert_eq!(r.consultar(1, 5_999), Estado::Pendiente(6_000));
+    }
+
+    #[test]
+    fn la_interfaz_ve_vencer_un_pedido_sin_enganche_y_lo_deja_resuelto() {
+        let p = Pendientes::nuevo();
+        p.registrar_inicial(1, "a", 60_000, 40);
+        assert!(matches!(p.vigilar(1), Estado::Pendiente(_)));
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(p.vigilar(1), Estado::Vencido);
+        assert_eq!(p.esperar(1), Esperado::Decision(Decision::SinDecision));
+        assert!(!p.resolver(1, Decision::Permitir), "vencido ya no se puede permitir");
+    }
+
+    #[test]
+    fn la_interfaz_ve_vencer_el_plazo_aunque_nadie_espere() {
+        let p = Pendientes::nuevo();
+        p.registrar(1, "a", 30);
+        std::thread::sleep(Duration::from_millis(70));
+        assert_eq!(p.vigilar(1), Estado::Vencido);
+        assert_eq!(p.vigilar(2), Estado::Desconocido);
+    }
+
+    #[test]
+    fn vigilar_ve_lo_resuelto_y_no_lo_pisa() {
+        let p = Pendientes::nuevo();
+        p.registrar(1, "a", 10_000);
+        p.resolver(1, Decision::Permitir);
+        assert_eq!(p.vigilar(1), Estado::Resuelto(Decision::Permitir));
+    }
+
+    #[test]
+    fn esperar_engancha_y_la_ventana_deja_de_correr() {
+        let p = Arc::new(Pendientes::nuevo());
+        p.registrar_inicial(1, "a", 10_000, 40);
+        let hilo = {
+            let p = Arc::clone(&p);
+            std::thread::spawn(move || p.esperar_rebanada(1, Duration::from_secs(5)))
+        };
+        std::thread::sleep(Duration::from_millis(120));
+        assert!(matches!(p.vigilar(1), Estado::Pendiente(_)), "ya hay un hook esperando");
+        assert!(p.resolver(1, Decision::Rechazar));
+        assert_eq!(hilo.join().unwrap(), Some(Esperado::Decision(Decision::Rechazar)));
+    }
+
+    #[test]
+    fn una_rebanada_sin_novedades_vuelve_vacia_a_tiempo() {
+        let p = Pendientes::nuevo();
+        p.registrar(1, "a", 60_000);
+        let t = std::time::Instant::now();
+        assert_eq!(p.esperar_rebanada(1, Duration::from_millis(50)), None);
+        assert!(t.elapsed() >= Duration::from_millis(45) && t.elapsed() < Duration::from_secs(2));
+        assert!(p.resolver(1, Decision::Permitir), "seguía pendiente");
+    }
+
+    #[test]
+    fn una_rebanada_ve_vencer_resolver_y_el_id_desconocido() {
+        let p = Pendientes::nuevo();
+        p.registrar(1, "a", 30);
+        assert_eq!(p.esperar_rebanada(1, Duration::from_secs(5)), Some(Esperado::Vencido));
+        assert_eq!(p.esperar_rebanada(1, Duration::from_secs(5)), Some(Esperado::Decision(Decision::SinDecision)));
+        assert_eq!(p.esperar_rebanada(7, Duration::from_millis(10)), Some(Esperado::Desconocido));
+        p.registrar(2, "b", 10_000);
+        p.resolver(2, Decision::Permitir);
+        assert_eq!(p.esperar_rebanada(2, Duration::ZERO), Some(Esperado::Decision(Decision::Permitir)));
     }
 
     #[test]

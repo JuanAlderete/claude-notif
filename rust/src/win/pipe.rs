@@ -10,13 +10,15 @@ use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_NONE, FlushFileBuffers, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
 };
 use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_MESSAGE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE,
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_MESSAGE, PeekNamedPipe, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE,
     PIPE_UNLIMITED_INSTANCES, PIPE_WAIT, WaitNamedPipeW,
 };
 use windows::core::{PCWSTR, w};
 
 const NOMBRE: PCWSTR = w!(r"\\.\pipe\claude-notif");
 const CONFIRMADO: u8 = 1;
+/// Cada cuánto el hilo que espera una decisión mira si el hook sigue del otro lado.
+const REBANADA: Duration = Duration::from_secs(1);
 
 /// Abre el pipe del popup (esperando un poco si todas las instancias están ocupadas).
 fn conectar() -> Option<HANDLE> {
@@ -115,11 +117,38 @@ pub enum Recepcion {
     AceptadaYEsperar(u64),
 }
 
+/// ¿El hook del otro lado ya no está (murió o cerró el pipe)? PeekNamedPipe falla con pipe roto.
+fn cliente_se_fue(h: HANDLE) -> bool {
+    unsafe { PeekNamedPipe(h, None, 0, None, None, None).is_err() }
+}
+
+/// Espera la decisión de un pedido en rebanadas: entre una y otra mira si el hook sigue ahí. Si se fue, o el pedido
+/// venció, resuelve sin decisión y llama a `al_vencer` (la tarjeta ya no tiene a quién contestar).
+fn esperar_decision(h: HANDLE, id: u64, al_vencer: &dyn Fn(u64)) -> Decision {
+    loop {
+        match PENDIENTES.esperar_rebanada(id, REBANADA) {
+            Some(Esperado::Decision(d)) => return d,
+            Some(Esperado::Vencido) => {
+                al_vencer(id);
+                return Decision::SinDecision;
+            }
+            Some(Esperado::Desconocido) => return Decision::SinDecision,
+            None if cliente_se_fue(h) => {
+                PENDIENTES.resolver(id, Decision::SinDecision);
+                al_vencer(id);
+                return Decision::SinDecision;
+            }
+            None => {}
+        }
+    }
+}
+
 /// Atiende el pipe. Cada conexión se lee en su propio hilo (un cliente lento no traba a los demás) y la próxima
 /// instancia se crea antes de atender la actual (un hook que llega justo no encuentra el pipe cerrado).
 /// `al_recibir` decide qué hacer con el mensaje; solo si lo acepta se confirma al hook. Si pidió esperar un pedido, el
-/// hilo de esa conexión duerme hasta que la tarjeta lo resuelva y escribe un byte con la decisión. Si el pedido vence,
-/// contesta sin decisión y llama a `al_vencer` (para que la interfaz saque la tarjeta, que ya no puede responder).
+/// hilo de esa conexión duerme (en rebanadas de 1 s, mirando si el hook sigue ahí) hasta que la tarjeta lo resuelva y
+/// escribe un byte con la decisión. Si el pedido vence o el hook se va, contesta sin decisión y llama a `al_vencer`
+/// (para que la interfaz saque la tarjeta, que ya no puede responder).
 pub fn escuchar(al_recibir: impl Fn(Vec<u8>) -> Recepcion + Send + Sync + 'static, al_vencer: impl Fn(u64) + Send + Sync + 'static) {
     let al_recibir = Arc::new(al_recibir);
     let al_vencer = Arc::new(al_vencer);
@@ -145,14 +174,7 @@ pub fn escuchar(al_recibir: impl Fn(Vec<u8>) -> Recepcion + Send + Sync + 'stati
                         let mut n = 0u32;
                         let _ = WriteFile(h, Some(&[CONFIRMADO]), Some(&mut n), None);
                         if let Recepcion::AceptadaYEsperar(id) = recepcion {
-                            let decision = match PENDIENTES.esperar(id) {
-                                Esperado::Decision(d) => d,
-                                Esperado::Vencido => {
-                                    al_vencer(id);
-                                    Decision::SinDecision
-                                }
-                                Esperado::Desconocido => Decision::SinDecision,
-                            };
+                            let decision = esperar_decision(h, id, &*al_vencer);
                             let _ = WriteFile(h, Some(&[decision.a_byte()]), Some(&mut n), None);
                         }
                         let _ = FlushFileBuffers(h); // que el hook lea la confirmación antes de desconectar

@@ -8,7 +8,7 @@ use crate::aviso::{Aviso, Estado};
 use crate::arranque::{Arranque, arrancar};
 use crate::botones::{self, Boton};
 use crate::origen::Origen;
-use crate::pendientes::{PENDIENTES, ahora_ms};
+use crate::pendientes::{Estado as EstadoPedido, PENDIENTES, ahora_ms};
 use crate::permiso::{Decision, Mensaje, Pedido, leer_mensaje};
 use crate::{foco, pila, uri};
 use std::cell::{Cell, RefCell};
@@ -45,6 +45,9 @@ const T_REGION: usize = 1;
 const T_INACTIVO: usize = 2;
 const T_AUTO: usize = 0x1_0000;
 const T_QUITAR: usize = 0x2_0000;
+const T_PEDIDO: usize = 0x3_0000;
+/// Un pedido nacido con el popup espera este rato a que su hook se enganche; si no, la tarjeta sale.
+const ENGANCHE_MS: u64 = 10_000;
 const AUTO_CIERRE_MS: u32 = 8_000;
 // Sin tarjetas, el proceso se cierra: en reposo no existe (0 MB, 0 % CPU).
 const INACTIVO_MS: u32 = 60 * 1000;
@@ -196,6 +199,7 @@ impl Popup {
             let _ = self.g.raiz.AddVisual(&t.raiz, true, None);
         }
         self.tarjetas.insert(0, t);
+        self.vigilar_pedido(id);
         while self.tarjetas.len() > MAX_VISIBLES {
             let i = self.tarjetas.iter().rposition(|t| !t.espera).unwrap_or(self.tarjetas.len() - 1);
             let id_sobra = self.tarjetas[i].id;
@@ -318,6 +322,7 @@ impl Popup {
             let t = self.tarjetas.remove(i);
             resolver(t.aviso.pedido, Decision::SinDecision);
             self.sin_timer(T_AUTO + id as usize);
+            self.sin_timer(T_PEDIDO + id as usize);
             if self.hover.is_some_and(|(h, _)| h == id) {
                 self.hover = None;
             }
@@ -332,6 +337,7 @@ impl Popup {
         let t = self.tarjetas.remove(i);
         resolver(t.aviso.pedido, Decision::SinDecision);
         self.sin_timer(T_AUTO + id as usize);
+        self.sin_timer(T_PEDIDO + id as usize);
         if self.hover.is_some_and(|(h, _)| h == id) {
             self.hover = None;
         }
@@ -403,7 +409,8 @@ impl Popup {
                     self.iniciar_salida(tarjeta, false);
                 }
             }
-            i if i >= T_QUITAR => self.terminar_salida((i - T_QUITAR) as u32),
+            i if (T_QUITAR..T_PEDIDO).contains(&i) => self.terminar_salida((i - T_QUITAR) as u32),
+            i if i >= T_PEDIDO => self.vigilar_pedido((i - T_PEDIDO) as u32),
             _ => {}
         }
     }
@@ -496,6 +503,22 @@ impl Popup {
         }
     }
 
+    /// Pone un temporizador al vencimiento del pedido de la tarjeta, sin depender de ningún hilo del pipe. Al sonar, si el
+    /// pedido venció (o ya no está pendiente) la tarjeta sale; si cambió su plazo (se enganchó el hook) se reprograma.
+    fn vigilar_pedido(&mut self, tarjeta: u32) {
+        let Some(pedido) = self.tarjetas.iter().find(|t| t.id == tarjeta).and_then(|t| t.aviso.pedido).filter(|p| p.botones) else {
+            self.sin_timer(T_PEDIDO + tarjeta as usize);
+            return;
+        };
+        match PENDIENTES.vigilar(pedido.id) {
+            EstadoPedido::Pendiente(vence) => {
+                let falta = vence.saturating_sub(ahora_ms()).clamp(1, u64::from(u32::MAX));
+                self.timer(T_PEDIDO + tarjeta as usize, falta as u32);
+            }
+            _ => self.iniciar_salida(tarjeta, false),
+        }
+    }
+
     /// El hook dejó de esperar: la tarjeta ya no puede contestar nada, así que sale (el toast queda en el Centro).
     fn pedido_vencido(&mut self, pedido: u64) {
         let ids: Vec<u32> = self.tarjetas.iter().filter(|t| t.aviso.pedido.is_some_and(|p| p.id == pedido)).map(|t| t.id).collect();
@@ -573,14 +596,12 @@ unsafe extern "system" fn evento_foco(_: HWINEVENTHOOK, ev: u32, hwnd: HWND, obj
     }
 }
 
-fn con_popup(f: impl FnOnce(&mut Popup)) {
-    POPUP.with(|c| {
-        if let Ok(mut b) = c.try_borrow_mut() {
-            if let Some(p) = b.as_mut() {
-                f(p);
-            }
-        }
-    });
+/// Corre `f` con el popup. false si no pudo (en uso o ya no existe): `f` no corrió.
+fn con_popup(f: impl FnOnce(&mut Popup)) -> bool {
+    POPUP.with(|c| match c.try_borrow_mut() {
+        Ok(mut b) => b.as_mut().map(f).is_some(),
+        Err(_) => false,
+    })
 }
 
 fn coords(p: &Popup, lp: LPARAM) -> (f32, f32) {
@@ -595,7 +616,10 @@ unsafe extern "system" fn proc_ventana(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
             WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
             WM_AVISO => {
                 let aviso = *Box::from_raw(lp.0 as *mut Aviso);
-                con_popup(|p| p.mostrar(aviso, true));
+                let pedido = aviso.pedido;
+                if !con_popup(|p| p.mostrar(aviso, true)) {
+                    resolver(pedido, Decision::SinDecision); // sin tarjeta no hay quién conteste: que el hook no espere
+                }
                 return LRESULT(0);
             }
             WM_FOCO => {
@@ -736,6 +760,10 @@ fn iniciar_y_atender(inicial: Option<Aviso>) -> windows::core::Result<()> {
         popup.region(None);
         POPUP.with(|c| *c.borrow_mut() = Some(popup));
 
+        // Se anota antes de abrir el pipe: ningún enganche puede llegar a un pedido que todavía no existe.
+        if let Some(p) = inicial.as_ref().and_then(|a| a.pedido.filter(|p| p.botones).map(|p| (p, a.sesion.as_str()))) {
+            PENDIENTES.registrar_inicial(p.0.id, p.1, p.0.plazo_ms(), ENGANCHE_MS);
+        }
         let destino = hwnd.0 as isize;
         super::pipe::escuchar(
             move |datos| {
@@ -768,10 +796,10 @@ fn iniciar_y_atender(inicial: Option<Aviso>) -> windows::core::Result<()> {
         );
         SetTimer(hwnd, T_INACTIVO, INACTIVO_MS, None);
         if let Some(aviso) = inicial {
-            if let Some(p) = aviso.pedido.filter(|p| p.botones) {
-                PENDIENTES.registrar(p.id, &aviso.sesion, p.plazo_ms()); // el hook se engancha después por su id
+            let pedido = aviso.pedido;
+            if !con_popup(|p| p.mostrar(aviso, true)) {
+                resolver(pedido, Decision::SinDecision);
             }
-            con_popup(|p| p.mostrar(aviso, true));
         }
 
         let mut msg = MSG::default();
