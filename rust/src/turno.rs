@@ -58,6 +58,11 @@ fn es_pedido(linea: &Value) -> bool {
     if linea.get("type").and_then(Value::as_str) != Some("user") || linea.get("isSidechain").and_then(Value::as_bool) == Some(true) {
         return false;
     }
+    // Texto que Claude Code inyecta a mitad del turno (p. ej. una skill): isMeta y sin origen.
+    // Un aviso con origen (un agente que termina) sí despierta a Claude y arranca el turno.
+    if linea.get("isMeta").and_then(Value::as_bool) == Some(true) && linea.get("origin").is_none() {
+        return false;
+    }
     match linea.pointer("/message/content") {
         Some(Value::String(_)) => true,
         Some(Value::Array(bloques)) => !bloques.iter().any(|b| b.get("type").and_then(Value::as_str) == Some("tool_result")),
@@ -200,6 +205,25 @@ mod tests {
         assert_eq!(inicio_del_turno(&lateral), None);
         let falso = json!({ "type": "user", "isSidechain": false, "timestamp": "2026-11-30T14:03:12Z", "message": { "content": "ok" } }).to_string();
         assert_eq!(inicio_del_turno(&falso), Some(T0));
+    }
+
+    #[test]
+    fn el_texto_inyectado_a_mitad_del_turno_no_es_un_pedido() {
+        // Claude Code escribe el contenido de una skill como `user` con isMeta y sin origin.
+        let skill = json!({ "type": "user", "isMeta": true, "timestamp": "2026-11-30T14:09:00Z",
+            "message": { "content": [{ "type": "text", "text": "Base directory for this skill: ..." }] } }).to_string();
+        let t = unir(&[user(json!("pedido"), "2026-11-30T14:03:12Z"), skill.clone()]);
+        assert_eq!(inicio_del_turno(&t), Some(T0));
+        assert_eq!(inicio_del_turno(&skill), None);
+    }
+
+    #[test]
+    fn un_aviso_con_origen_si_arranca_el_turno_aunque_sea_meta() {
+        // El aviso de un agente en segundo plano despierta a Claude: es el inicio del turno.
+        let aviso = json!({ "type": "user", "isMeta": true, "origin": { "kind": "peer" }, "timestamp": "2026-11-30T14:03:12Z",
+            "message": { "content": "terminó el agente" } }).to_string();
+        let t = unir(&[user(json!("pedido"), "2026-11-30T13:00:00Z"), aviso]);
+        assert_eq!(inicio_del_turno(&t), Some(T0));
     }
 
     #[test]
