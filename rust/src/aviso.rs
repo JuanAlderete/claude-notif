@@ -1,6 +1,7 @@
 //! Entrada de un hook de Claude Code -> aviso para el popup.
 
 use crate::origen::Origen;
+use crate::permiso::{self, Pedido};
 use crate::turno;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -61,6 +62,9 @@ pub struct Aviso {
     /// Archivos distintos que el turno editó (solo en un Stop, y solo si se pudo leer el transcript).
     #[serde(default)]
     pub archivos: Option<u32>,
+    /// El pedido de permiso al que contesta la tarjeta (solo en un PermissionRequest).
+    #[serde(default)]
+    pub pedido: Option<Pedido>,
 }
 
 impl Aviso {
@@ -97,6 +101,10 @@ pub struct Contexto<'a> {
     pub ahora_ms: i64,
     /// Un "Terminó" de un turno más corto que esto no avisa. 0 avisa siempre.
     pub min_turno_segundos: u64,
+    /// Cuánto espera el hook una respuesta desde la tarjeta. 0: los permisos no llevan botones.
+    pub permiso_espera_segundos: u64,
+    /// Identifica el pedido de permiso de este hook. Inyectado para que los tests no dependan del reloj.
+    pub id_pedido: u64,
 }
 
 const MAX_RESUMEN: usize = 330; // ~6 líneas de la tarjeta
@@ -104,7 +112,7 @@ const MAX_RESUMEN: usize = 330; // ~6 líneas de la tarjeta
 pub fn construir_aviso(entrada: &Value, ctx: &Contexto) -> Option<Aviso> {
     let cwd = entrada.get("cwd")?.as_str()?;
     let texto_de = |k: &str| entrada.get(k).and_then(Value::as_str).unwrap_or("").to_string();
-    let (mut duracion, mut resultado, mut archivos) = (None, None, None);
+    let (mut duracion, mut resultado, mut archivos, mut pedido) = (None, None, None, None);
     let (estado, texto) = match entrada.get("hook_event_name").and_then(Value::as_str)? {
         "Stop" => {
             let transcript = entrada.get("transcript_path").and_then(Value::as_str).and_then(|r| (ctx.leer_archivo)(r));
@@ -128,10 +136,15 @@ pub fn construir_aviso(entrada: &Value, ctx: &Contexto) -> Option<Aviso> {
             }
         }
         "Notification" => match entrada.get("notification_type").and_then(Value::as_str)? {
-            "permission_prompt" => (Estado::Permiso, texto_de("message")),
+            // Ya lo cubre el PermissionRequest, que llega antes y trae la acción.
             "elicitation_dialog" => (Estado::Pregunta, texto_de("message")),
             _ => return None,
         },
+        "PermissionRequest" => {
+            let herramienta = entrada.get("tool_name").and_then(Value::as_str).unwrap_or("");
+            pedido = Some(permiso::pedido_para(herramienta, ctx.id_pedido, ctx.permiso_espera_segundos));
+            (Estado::Permiso, permiso::resumen_accion(herramienta, entrada.get("tool_input")))
+        }
         _ => return None,
     };
     let (proyecto, carpeta, worktree) = ubicar(cwd);
@@ -141,7 +154,8 @@ pub fn construir_aviso(entrada: &Value, ctx: &Contexto) -> Option<Aviso> {
         iniciales: iniciales(&proyecto),
         proyecto,
         hora: format!("{:02}:{:02}", ctx.hora.0, ctx.hora.1),
-        resumen: recortar(&limpiar_markdown(&texto)),
+        // La acción de un permiso es un comando o una ruta: no es markdown, no se limpia.
+        resumen: if pedido.is_some() { recortar(&texto) } else { recortar(&limpiar_markdown(&texto)) },
         abrir_chat: ctx.entrypoint == Some("claude-vscode") && sesion_valida(&sesion),
         sesion,
         cwd: cwd.to_string(),
@@ -151,6 +165,7 @@ pub fn construir_aviso(entrada: &Value, ctx: &Contexto) -> Option<Aviso> {
         duracion_segundos: duracion,
         resultado,
         archivos,
+        pedido,
     })
 }
 
@@ -281,7 +296,7 @@ mod tests {
     }
 
     fn ctx<'a>(leer: &'a dyn Fn(&str) -> Option<String>) -> Contexto<'a> {
-        Contexto { entrypoint: Some("claude-vscode"), hora: (11, 42), leer_archivo: leer, origen: Origen::Vscode, ahora_ms: 0, min_turno_segundos: 0 }
+        Contexto { entrypoint: Some("claude-vscode"), hora: (11, 42), leer_archivo: leer, origen: Origen::Vscode, ahora_ms: 0, min_turno_segundos: 0, permiso_espera_segundos: 300, id_pedido: 1 }
     }
 
     fn base(extra: Value) -> Value {
@@ -321,14 +336,85 @@ mod tests {
     }
 
     #[test]
-    fn permission_prompt_es_permiso_y_usa_el_mensaje() {
-        let a = construir_aviso(
-            &base(json!({ "hook_event_name": "Notification", "notification_type": "permission_prompt", "message": "Claude needs your permission to use PowerShell" })),
-            &ctx(&sin_archivo),
-        )
-        .unwrap();
-        assert_eq!(a.estado, Estado::Permiso);
-        assert_eq!(a.resumen, "Claude needs your permission to use PowerShell");
+    fn el_permission_prompt_se_ignora_porque_ya_avisa_el_permission_request() {
+        let e = base(json!({ "hook_event_name": "Notification", "notification_type": "permission_prompt", "message": "Claude needs your permission to use PowerShell" }));
+        assert_eq!(construir_aviso(&e, &ctx(&sin_archivo)), None);
+    }
+
+    fn permiso(herramienta: &str, entrada: Value) -> Value {
+        base(json!({ "hook_event_name": "PermissionRequest", "tool_name": herramienta, "tool_input": entrada, "permission_mode": "default" }))
+    }
+
+    #[test]
+    fn permission_request_de_bash_es_permiso_con_el_comando_y_botones() {
+        let a = construir_aviso(&permiso("Bash", json!({ "command": "git push origin main", "description": "sube" })), &ctx(&sin_archivo)).unwrap();
+        assert_eq!((a.estado.clone(), a.resumen.as_str(), a.proyecto.as_str(), a.sesion.as_str()), (Estado::Permiso, "git push origin main", "ordenes", "s1"));
+        assert_eq!(a.pedido, Some(Pedido { id: 1, botones: true, espera_segundos: 300 }));
+    }
+
+    #[test]
+    fn permission_request_de_una_edicion_muestra_la_ruta() {
+        let a = construir_aviso(&permiso("Edit", json!({ "file_path": "C:/r/ordenes/src/a.rs", "old_string": "x" })), &ctx(&sin_archivo)).unwrap();
+        assert_eq!(a.resumen, "C:/r/ordenes/src/a.rs");
+        assert!(a.pedido.is_some_and(|p| p.botones));
+    }
+
+    #[test]
+    fn el_comando_conserva_su_sintaxis_aunque_parezca_markdown() {
+        let a = construir_aviso(&permiso("Bash", json!({ "command": "echo `date` *.rs > out_1.txt" })), &ctx(&sin_archivo)).unwrap();
+        assert_eq!(a.resumen, "echo `date` *.rs > out_1.txt");
+    }
+
+    #[test]
+    fn preguntas_y_planes_van_sin_botones() {
+        for h in ["AskUserQuestion", "ExitPlanMode"] {
+            let a = construir_aviso(&permiso(h, json!({ "questions": [] })), &ctx(&sin_archivo)).unwrap();
+            assert_eq!(a.estado, Estado::Permiso, "{h}");
+            assert!(a.pedido.is_some_and(|p| !p.botones), "{h}");
+        }
+    }
+
+    #[test]
+    fn sin_nombre_de_herramienta_ni_entrada_avisa_sin_botones() {
+        let e = base(json!({ "hook_event_name": "PermissionRequest" }));
+        let a = construir_aviso(&e, &ctx(&sin_archivo)).unwrap();
+        assert_eq!((a.resumen.as_str(), a.pedido.map(|p| p.botones)), ("una herramienta", Some(false)));
+        let a = construir_aviso(&permiso("Bash", Value::Null), &ctx(&sin_archivo)).unwrap();
+        assert_eq!((a.resumen.as_str(), a.pedido.map(|p| p.botones)), ("Bash", Some(true)));
+    }
+
+    #[test]
+    fn un_comando_enorme_se_recorta_para_la_tarjeta() {
+        let a = construir_aviso(&permiso("Bash", json!({ "command": "x".repeat(10_000) })), &ctx(&sin_archivo)).unwrap();
+        assert_eq!(a.resumen.chars().count(), MAX_RESUMEN);
+        assert!(a.resumen.ends_with('…'));
+    }
+
+    #[test]
+    fn con_espera_cero_el_permiso_no_lleva_botones() {
+        let c = Contexto { permiso_espera_segundos: 0, ..ctx(&sin_archivo) };
+        let a = construir_aviso(&permiso("Bash", json!({ "command": "ls" })), &c).unwrap();
+        assert!(a.pedido.is_some_and(|p| !p.botones));
+    }
+
+    #[test]
+    fn permission_request_sin_cwd_se_ignora() {
+        let e = json!({ "hook_event_name": "PermissionRequest", "tool_name": "Bash", "tool_input": { "command": "ls" } });
+        assert_eq!(construir_aviso(&e, &ctx(&sin_archivo)), None);
+    }
+
+    #[test]
+    fn solo_el_permission_request_lleva_pedido() {
+        assert_eq!(stop("ok").pedido, None);
+        let q = construir_aviso(&base(json!({ "hook_event_name": "Notification", "notification_type": "elicitation_dialog", "message": "x" })), &ctx(&sin_archivo)).unwrap();
+        assert_eq!(q.pedido, None);
+    }
+
+    #[test]
+    fn un_aviso_viejo_sin_pedido_igual_se_lee() {
+        let mut v = serde_json::to_value(stop("ok")).unwrap();
+        v.as_object_mut().unwrap().remove("pedido");
+        assert_eq!(serde_json::from_value::<Aviso>(v).unwrap().pedido, None);
     }
 
     #[test]
@@ -489,14 +575,14 @@ mod tests {
     #[test]
     fn el_aviso_lleva_el_origen_del_contexto() {
         for origen in [Origen::Ninguno, Origen::Ventana { hwnd: 77, titulo: "⠂ x".into() }] {
-            let c = Contexto { entrypoint: Some("cli"), hora: (1, 1), leer_archivo: &sin_archivo, origen: origen.clone(), ahora_ms: 0, min_turno_segundos: 0 };
+            let c = Contexto { entrypoint: Some("cli"), hora: (1, 1), leer_archivo: &sin_archivo, origen: origen.clone(), ahora_ms: 0, min_turno_segundos: 0, permiso_espera_segundos: 300, id_pedido: 1 };
             assert_eq!(construir_aviso(&base(json!({ "hook_event_name": "Stop", "last_assistant_message": "ok" })), &c).unwrap().origen, origen);
         }
     }
 
     #[test]
     fn hora_con_dos_digitos() {
-        let c = Contexto { entrypoint: None, hora: (9, 5), leer_archivo: &sin_archivo, origen: Origen::Vscode, ahora_ms: 0, min_turno_segundos: 0 };
+        let c = Contexto { entrypoint: None, hora: (9, 5), leer_archivo: &sin_archivo, origen: Origen::Vscode, ahora_ms: 0, min_turno_segundos: 0, permiso_espera_segundos: 300, id_pedido: 1 };
         assert_eq!(construir_aviso(&base(json!({ "hook_event_name": "Stop", "last_assistant_message": "ok" })), &c).unwrap().hora, "09:05");
         assert_eq!(stop("ok").hora, "11:42");
     }
@@ -505,7 +591,7 @@ mod tests {
     fn abrir_chat_solo_con_extension_y_sesion_valida() {
         assert!(stop("ok").abrir_chat);
         for ep in [Some("cli"), None] {
-            let c = Contexto { entrypoint: ep, hora: (1, 1), leer_archivo: &sin_archivo, origen: Origen::Vscode, ahora_ms: 0, min_turno_segundos: 0 };
+            let c = Contexto { entrypoint: ep, hora: (1, 1), leer_archivo: &sin_archivo, origen: Origen::Vscode, ahora_ms: 0, min_turno_segundos: 0, permiso_espera_segundos: 300, id_pedido: 1 };
             assert!(!construir_aviso(&base(json!({ "hook_event_name": "Stop", "last_assistant_message": "ok" })), &c).unwrap().abrir_chat);
         }
         for sesion in [Value::Null, json!("a&b=c")] {
@@ -560,7 +646,7 @@ mod tests {
     fn las_notificaciones_avisan_siempre_aunque_el_turno_sea_corto() {
         let leer = |_: &str| Some(pedido("2026-11-30T14:03:12Z"));
         let c = Contexto { ahora_ms: T0 + 1000, min_turno_segundos: 30, ..ctx(&leer) };
-        for tipo in ["permission_prompt", "elicitation_dialog"] {
+        for tipo in ["elicitation_dialog"] {
             let e = base(json!({ "hook_event_name": "Notification", "notification_type": tipo, "message": "x", "transcript_path": "t.jsonl" }));
             assert!(construir_aviso(&e, &c).is_some_and(|a| a.duracion_segundos.is_none()), "{tipo}");
         }
@@ -696,7 +782,7 @@ mod tests {
     fn las_notificaciones_no_llevan_resultado_ni_archivos() {
         let leer = |_: &str| Some([pedido("2026-11-30T14:03:12Z"), uso("Edit", "/r/a.rs"), res(true)].join("\n"));
         let c = Contexto { ahora_ms: T0 + 60_000, ..ctx(&leer) };
-        for tipo in ["permission_prompt", "elicitation_dialog"] {
+        for tipo in ["elicitation_dialog"] {
             let e = base(json!({ "hook_event_name": "Notification", "notification_type": tipo, "message": "x", "transcript_path": "t.jsonl" }));
             let a = construir_aviso(&e, &c).unwrap();
             assert_eq!((a.resultado, a.archivos), (None, None), "{tipo}");

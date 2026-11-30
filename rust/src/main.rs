@@ -8,8 +8,10 @@ mod aviso;
 mod color;
 mod foco;
 mod origen;
+mod permiso;
 mod hook;
 mod no_molestar;
+mod pendientes;
 mod pila;
 mod preferencias;
 mod turno;
@@ -51,6 +53,12 @@ impl hook::Puertos for PuertosReales {
     }
 }
 
+/// Id del pedido de este hook: único entre hooks concurrentes (reloj + proceso).
+fn nuevo_id_pedido() -> u64 {
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
+    nanos ^ (u64::from(std::process::id()) << 40)
+}
+
 fn correr_hook() {
     let mut crudo = String::new();
     let _ = std::io::stdin().read_to_string(&mut crudo);
@@ -70,6 +78,8 @@ fn correr_hook() {
         origen,
         ahora_ms,
         min_turno_segundos: prefs.min_turno_segundos,
+        permiso_espera_segundos: prefs.permiso_espera_segundos,
+        id_pedido: nuevo_id_pedido(),
     };
     hook::procesar(&crudo, &ctx, &PuertosReales);
 }

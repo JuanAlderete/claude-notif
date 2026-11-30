@@ -74,7 +74,7 @@ mod tests {
         None
     }
     fn ctx() -> Contexto<'static> {
-        Contexto { entrypoint: Some("claude-vscode"), hora: (11, 42), leer_archivo: &sin_archivo, origen: crate::origen::Origen::Vscode, ahora_ms: 0, min_turno_segundos: 0 }
+        Contexto { entrypoint: Some("claude-vscode"), hora: (11, 42), leer_archivo: &sin_archivo, origen: crate::origen::Origen::Vscode, ahora_ms: 0, min_turno_segundos: 0, permiso_espera_segundos: 300, id_pedido: 1 }
     }
     const STOP: &str = r#"{"hook_event_name":"Stop","session_id":"a-1","cwd":"C:/r/ordenes","last_assistant_message":"Listo."}"#;
 

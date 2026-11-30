@@ -1,0 +1,230 @@
+//! Pedidos de permiso desde la tarjeta: la decisión, el pedido que viaja con el aviso y el texto de la acción.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::time::Duration;
+
+/// Lo que se le contesta a Claude Code. `SinDecision` deja que aparezca el diálogo normal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Decision {
+    Permitir,
+    Rechazar,
+    SinDecision,
+}
+
+/// Cuánto espera el hook como máximo: el hook de settings.json tiene timeout 360 y hay que salir antes.
+pub const ESPERA_MAXIMA_SEGUNDOS: u64 = 340;
+
+/// El pedido de un PermissionRequest, tal como viaja en el aviso hasta el popup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pedido {
+    pub id: u64,
+    /// false: la tarjeta no tiene botones y el hook no espera (preguntas y planes).
+    pub botones: bool,
+    pub espera_segundos: u64,
+}
+
+/// Mensaje del hook que lanzó el popup para engancharse a un pedido que ya está en la tarjeta.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Espera {
+    pub esperar: u64,
+}
+
+impl Decision {
+    pub fn a_byte(self) -> u8 {
+        match self {
+            Decision::SinDecision => 0,
+            Decision::Permitir => 1,
+            Decision::Rechazar => 2,
+        }
+    }
+
+    /// Cualquier byte que no sea un permiso o un rechazo explícito no decide nada.
+    pub fn desde_byte(b: u8) -> Decision {
+        match b {
+            1 => Decision::Permitir,
+            2 => Decision::Rechazar,
+            _ => Decision::SinDecision,
+        }
+    }
+
+    /// Lo que se imprime por stdout; None = no imprimir nada.
+    pub fn salida_hook(self) -> Option<String> {
+        let decision = match self {
+            Decision::Permitir => serde_json::json!({ "behavior": "allow" }),
+            Decision::Rechazar => serde_json::json!({ "behavior": "deny", "message": "Rechazado desde la notificación" }),
+            Decision::SinDecision => return None,
+        };
+        serde_json::to_string(&serde_json::json!({ "hookSpecificOutput": { "hookEventName": "PermissionRequest", "decision": decision } })).ok()
+    }
+}
+
+/// Herramientas cuyo permiso no se puede contestar desde afuera (necesitan que la persona elija o apruebe el plan).
+const SIN_BOTONES: [&str; 2] = ["AskUserQuestion", "ExitPlanMode"];
+const MAX_ACCION: usize = 2000;
+
+pub fn pedido_para(herramienta: &str, id: u64, espera_segundos: u64) -> Pedido {
+    let botones = !herramienta.is_empty() && !SIN_BOTONES.contains(&herramienta) && espera_segundos > 0;
+    Pedido { id, botones, espera_segundos: espera_segundos.min(ESPERA_MAXIMA_SEGUNDOS) }
+}
+
+fn en_una_linea(texto: &str) -> String {
+    texto.chars().take(MAX_ACCION).collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Qué va a hacer Claude, en una línea: el comando, el archivo, o la herramienta con su entrada compacta.
+pub fn resumen_accion(herramienta: &str, entrada: Option<&Value>) -> String {
+    let nombre = if herramienta.is_empty() { "una herramienta" } else { herramienta };
+    let clave = match herramienta {
+        "Bash" => Some("command"),
+        "Edit" | "Write" | "MultiEdit" => Some("file_path"),
+        "NotebookEdit" => Some("notebook_path"),
+        _ => None,
+    };
+    let directo = clave.and_then(|k| entrada?.get(k)?.as_str()).map(en_una_linea).filter(|t| !t.is_empty());
+    if let Some(t) = directo {
+        return t;
+    }
+    match entrada {
+        Some(Value::Object(o)) if !o.is_empty() => en_una_linea(&format!("{nombre} {}", Value::Object(o.clone()))),
+        _ => nombre.to_string(),
+    }
+}
+
+/// Corre `f` en un hilo y espera como mucho `limite`. None si no terminó a tiempo (el hilo queda; el proceso lo cierra al salir).
+pub fn con_limite<T: Send + 'static>(limite: Duration, f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    rx.recv_timeout(limite).ok()
+}
+
+// Modos de falla:
+// - Byte desconocido (0, 3, 255) -> SinDecision, nunca Permitir.
+// - Herramientas que no admiten allow (AskUserQuestion, ExitPlanMode), sin nombre o con espera 0 -> sin botones.
+// - Espera enorme -> tope. Entrada ausente, sin comando, con comando que no es texto, enorme o con saltos de línea.
+// - Un hilo que no termina a tiempo -> None.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn los_bytes_van_y_vienen() {
+        for d in [Decision::Permitir, Decision::Rechazar, Decision::SinDecision] {
+            assert_eq!(Decision::desde_byte(d.a_byte()), d);
+        }
+        assert_eq!((Decision::Permitir.a_byte(), Decision::Rechazar.a_byte(), Decision::SinDecision.a_byte()), (1, 2, 0));
+    }
+
+    #[test]
+    fn un_byte_desconocido_no_decide() {
+        for b in [0u8, 3, 4, 127, 255] {
+            assert_eq!(Decision::desde_byte(b), Decision::SinDecision, "{b}");
+        }
+    }
+
+    #[test]
+    fn la_salida_del_hook_es_exacta() {
+        assert_eq!(
+            Decision::Permitir.salida_hook().as_deref(),
+            Some(r#"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow"}}}"#)
+        );
+        assert_eq!(
+            Decision::Rechazar.salida_hook().as_deref(),
+            Some(r#"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny","message":"Rechazado desde la notificación"}}}"#)
+        );
+        assert_eq!(Decision::SinDecision.salida_hook(), None);
+    }
+
+    #[test]
+    fn ni_el_rechazo_interrumpe_ni_el_permiso_cambia_la_entrada() {
+        let r: Value = serde_json::from_str(&Decision::Rechazar.salida_hook().unwrap()).unwrap();
+        assert!(r.pointer("/hookSpecificOutput/decision/interrupt").is_none());
+        let p: Value = serde_json::from_str(&Decision::Permitir.salida_hook().unwrap()).unwrap();
+        assert!(p.pointer("/hookSpecificOutput/decision/updatedInput").is_none());
+    }
+
+    #[test]
+    fn con_botones_salvo_preguntas_y_planes() {
+        for h in ["Bash", "Edit", "Write", "WebFetch", "mcp__x__y"] {
+            assert!(pedido_para(h, 7, 300).botones, "{h}");
+        }
+        for h in ["AskUserQuestion", "ExitPlanMode", ""] {
+            assert!(!pedido_para(h, 7, 300).botones, "{h:?}");
+        }
+    }
+
+    #[test]
+    fn la_espera_cero_no_tiene_botones_y_la_enorme_se_topa() {
+        assert!(!pedido_para("Bash", 1, 0).botones);
+        assert_eq!(pedido_para("Bash", 1, 1).espera_segundos, 1);
+        assert_eq!(pedido_para("Bash", 1, 300).espera_segundos, 300);
+        assert_eq!(pedido_para("Bash", 1, ESPERA_MAXIMA_SEGUNDOS + 1).espera_segundos, ESPERA_MAXIMA_SEGUNDOS);
+        assert_eq!(pedido_para("Bash", 9, u64::MAX).espera_segundos, ESPERA_MAXIMA_SEGUNDOS);
+        assert_eq!(pedido_para("Bash", 9, 5).id, 9);
+    }
+
+    #[test]
+    fn bash_muestra_el_comando() {
+        assert_eq!(resumen_accion("Bash", Some(&json!({ "command": "git push origin main", "description": "sube" }))), "git push origin main");
+        assert_eq!(resumen_accion("Bash", Some(&json!({ "command": "npm test" }))), "npm test");
+    }
+
+    #[test]
+    fn las_ediciones_muestran_la_ruta() {
+        for h in ["Edit", "Write", "MultiEdit"] {
+            assert_eq!(resumen_accion(h, Some(&json!({ "file_path": "C:/r/a b.rs", "content": "x" }))), "C:/r/a b.rs", "{h}");
+        }
+        assert_eq!(resumen_accion("NotebookEdit", Some(&json!({ "notebook_path": "C:/r/n.ipynb", "new_source": "x" }))), "C:/r/n.ipynb");
+    }
+
+    #[test]
+    fn otra_herramienta_muestra_su_nombre_y_la_entrada_compacta() {
+        assert_eq!(resumen_accion("WebFetch", Some(&json!({ "url": "https://a.b" }))), r#"WebFetch {"url":"https://a.b"}"#);
+        assert_eq!(resumen_accion("Bash", Some(&json!({ "description": "sin comando" }))), r#"Bash {"description":"sin comando"}"#);
+        assert_eq!(resumen_accion("Bash", Some(&json!({ "command": 5 }))), r#"Bash {"command":5}"#);
+    }
+
+    #[test]
+    fn sin_entrada_muestra_solo_la_herramienta() {
+        assert_eq!(resumen_accion("Bash", None), "Bash");
+        assert_eq!(resumen_accion("Bash", Some(&json!({}))), "Bash");
+        assert_eq!(resumen_accion("Bash", Some(&Value::Null)), "Bash");
+        assert_eq!(resumen_accion("", None), "una herramienta");
+    }
+
+    #[test]
+    fn un_comando_enorme_se_corta_sin_romper_caracteres() {
+        let r = resumen_accion("Bash", Some(&json!({ "command": "ñ".repeat(5000) })));
+        assert_eq!(r.chars().count(), 2000);
+        let r = resumen_accion("WebFetch", Some(&json!({ "url": "é".repeat(5000) })));
+        assert_eq!(r.chars().count(), 2000);
+    }
+
+    #[test]
+    fn los_saltos_de_linea_y_espacios_se_colapsan() {
+        assert_eq!(resumen_accion("Bash", Some(&json!({ "command": "cd x &&\n  ls\t-la\r\n" }))), "cd x && ls -la");
+    }
+
+    #[test]
+    fn con_limite_devuelve_el_resultado_si_llega_a_tiempo() {
+        assert_eq!(con_limite(Duration::from_secs(5), || 42), Some(42));
+    }
+
+    #[test]
+    fn con_limite_corta_si_no_llega() {
+        let t = std::time::Instant::now();
+        assert_eq!(con_limite(Duration::from_millis(30), || std::thread::sleep(Duration::from_secs(5))), None);
+        assert!(t.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn el_mensaje_de_espera_viaja_en_json() {
+        let m = serde_json::to_string(&Espera { esperar: 12 }).unwrap();
+        assert_eq!(m, r#"{"esperar":12}"#);
+        assert_eq!(serde_json::from_str::<Espera>(&m).unwrap(), Espera { esperar: 12 });
+        assert!(serde_json::from_str::<Espera>(r#"{"esperar":"x"}"#).is_err());
+    }
+}
