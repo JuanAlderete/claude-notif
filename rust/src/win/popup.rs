@@ -171,7 +171,7 @@ impl Popup {
             return;
         }
         if chat_al_frente(&aviso) {
-            self.cola.quitar(&cola::clave(&aviso.sesion, &aviso.cwd)); // ya lo estás viendo: no queda nada por ver
+            self.cola.quitar(&clave_de(&aviso)); // ya lo estás viendo: no queda nada por ver
             resolver(aviso.pedido, Decision::SinDecision); // sale el diálogo normal
             return;
         }
@@ -503,10 +503,10 @@ impl Popup {
             // El botón contesta primero: al sacar la tarjeta, la salida ya no puede pisar la decisión.
             (Zona::Boton(b), Some(t)) => {
                 resolver(t.aviso.pedido, b.decision());
-                self.cola.quitar(&cola::clave(&t.aviso.sesion, &t.aviso.cwd)); // decidido: ya no espera por vos
+                self.cola.quitar(&clave_de(&t.aviso)); // decidido: ya no espera por vos
             }
             (Zona::Cuerpo, Some(t)) => {
-                self.cola.quitar(&cola::clave(&t.aviso.sesion, &t.aviso.cwd));
+                self.cola.quitar(&clave_de(&t.aviso));
                 ir_al_chat(destino_de(&t.aviso));
             }
             _ => {}
@@ -517,7 +517,7 @@ impl Popup {
     /// El atajo: lleva al próximo chat de la cola. Si su ventana ya no existe se descarta y se prueba el siguiente.
     fn ir_al_siguiente(&mut self) {
         let Some(e) = self.cola.tomar(ahora_ms(), &super::abrir::destino_vivo, INTENTOS_ATAJO) else { return };
-        let tarjetas: Vec<u32> = self.tarjetas.iter().filter(|t| cola::clave(&t.aviso.sesion, &t.aviso.cwd) == e.clave).map(|t| t.id).collect();
+        let tarjetas: Vec<u32> = self.tarjetas.iter().filter(|t| clave_de(&t.aviso) == e.clave).map(|t| t.id).collect();
         for id in tarjetas {
             self.iniciar_salida(id, true);
         }
@@ -599,13 +599,17 @@ fn chat_al_frente_de(origen: &Origen, proyecto: &str, worktree: &str) -> bool {
     }
 }
 
+fn clave_de(a: &Aviso) -> String {
+    cola::clave(&a.sesion, &a.cwd)
+}
+
 fn destino_de(a: &Aviso) -> uri::Destino {
     uri::Destino { cwd: a.cwd.clone(), sesion: a.sesion.clone(), chat: a.abrir_chat, origen: a.origen.clone() }
 }
 
 fn entrada_de(a: &Aviso, ahora_ms: u64) -> Entrada {
     let clase = if a.estado == Estado::Termino { Clase::Termino } else { Clase::Espera };
-    Entrada { clave: cola::clave(&a.sesion, &a.cwd), clase, desde_ms: ahora_ms, destino: destino_de(a), proyecto: a.proyecto.clone(), worktree: a.worktree.clone() }
+    Entrada { clave: clave_de(a), clase, desde_ms: ahora_ms, destino: destino_de(a), proyecto: a.proyecto.clone(), worktree: a.worktree.clone() }
 }
 
 /// Lleva a la persona al chat, fuera del hilo de mensajes (abrir puede esperar a VS Code).

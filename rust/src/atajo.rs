@@ -16,6 +16,9 @@ pub struct Atajo {
     pub tecla: u32,
 }
 
+/// `POR_DEFECTO` ya parseado (un test lo mantiene al día).
+const FABRICA: Atajo = Atajo { modificadores: MOD_CONTROL | MOD_ALT, tecla: 0x43 };
+
 /// "Ctrl+Alt+C" -> Atajo. Sin mayúsculas obligatorias ni espacios obligatorios. None si no se entiende.
 pub fn parsear(texto: &str) -> Option<Atajo> {
     let mut modificadores = 0;
@@ -57,7 +60,7 @@ pub fn resolver(texto: &str) -> (Atajo, Option<String>) {
     match parsear(texto) {
         Some(a) => (a, None),
         None => (
-            parsear(POR_DEFECTO).unwrap_or(Atajo { modificadores: MOD_CONTROL | MOD_ALT, tecla: 0x43 }),
+            FABRICA,
             Some(format!("atajo {texto:?} inválido, se usa {POR_DEFECTO}")),
         ),
     }
