@@ -41,15 +41,24 @@ impl hook::Puertos for PuertosReales {
         let Some(datos) = serializar_y_guardar(aviso) else { return false };
         win::pipe::enviar(&datos)
     }
-    fn pedir(&self, aviso: &aviso::Aviso, pedido: &permiso::Pedido) -> Option<permiso::Decision> {
+    fn pedir(&self, aviso: &aviso::Aviso, _pedido: &permiso::Pedido, restante_ms: u64) -> Option<permiso::Decision> {
         let datos = serializar_y_guardar(aviso)?;
-        win::pipe::pedir(&datos, pedido.espera_segundos)
+        win::pipe::pedir(&datos, restante_ms)
     }
-    fn esperar_pedido(&self, pedido: &permiso::Pedido) -> permiso::Decision {
+    fn ahora_ms(&self) -> u64 {
+        ahora_monotono_ms()
+    }
+    fn esperar_pedido(&self, pedido: &permiso::Pedido, plazo: &permiso::Plazo) -> permiso::Decision {
         let Ok(datos) = serde_json::to_vec(&permiso::Espera { esperar: pedido.id }) else { return permiso::Decision::SinDecision };
-        // El popup recién lanzado tarda un momento en abrir el pipe: se reintenta, con tope (~4 s).
-        arranque::con_reintentos(40, 100, &|| win::pipe::pedir(&datos, pedido.espera_segundos), &|ms| std::thread::sleep(std::time::Duration::from_millis(ms)))
-            .unwrap_or(permiso::Decision::SinDecision)
+        // El popup recién lanzado tarda un momento en abrir el pipe: se reintenta (~4 s), descontando del plazo del hook.
+        let intento = || {
+            let restante = plazo.restante_ms(ahora_monotono_ms());
+            if restante == 0 {
+                return Some(permiso::Decision::SinDecision);
+            }
+            win::pipe::pedir(&datos, restante)
+        };
+        arranque::con_reintentos(40, 100, &intento, &|ms| std::thread::sleep(std::time::Duration::from_millis(ms))).unwrap_or(permiso::Decision::SinDecision)
     }
     fn lanzar_popup(&self, aviso: &aviso::Aviso) -> bool {
         const DETACHED_PROCESS: u32 = 0x0000_0008;
@@ -70,6 +79,12 @@ impl hook::Puertos for PuertosReales {
     }
 }
 
+/// Milisegundos desde que arrancó el hook (reloj monótono): mide el tope total de espera.
+fn ahora_monotono_ms() -> u64 {
+    static INICIO: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    u64::try_from(INICIO.get_or_init(std::time::Instant::now).elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
 /// Id del pedido de este hook: único entre hooks concurrentes (reloj + proceso).
 fn nuevo_id_pedido() -> u64 {
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
@@ -77,6 +92,7 @@ fn nuevo_id_pedido() -> u64 {
 }
 
 fn correr_hook() {
+    ahora_monotono_ms(); // fija el origen del reloj: el tope de espera cuenta desde acá
     let mut crudo = String::new();
     let _ = std::io::stdin().read_to_string(&mut crudo);
     let leer = |ruta: &str| std::fs::read_to_string(ruta).ok();

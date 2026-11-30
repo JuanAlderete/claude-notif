@@ -174,6 +174,24 @@ pub fn notificacion_redundante(aviso: &Aviso, tarjetas_vivas: &[&Aviso]) -> bool
         && tarjetas_vivas.iter().any(|t| t.sesion == aviso.sesion && t.pedido.is_some() && !t.desde_notificacion)
 }
 
+/// El tope de todo lo que el hook espera, contado desde que arrancó: reintentos de enganche y espera de la decisión comparten
+/// un mismo reloj. Los milisegundos son de un reloj monótono inyectado.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Plazo {
+    fin_ms: u64,
+}
+
+impl Plazo {
+    pub fn desde(inicio_ms: u64, espera_segundos: u64) -> Plazo {
+        Plazo { fin_ms: inicio_ms.saturating_add(espera_segundos.saturating_mul(1000)) }
+    }
+
+    /// Cuánto queda; 0 si ya se pasó.
+    pub fn restante_ms(&self, ahora_ms: u64) -> u64 {
+        self.fin_ms.saturating_sub(ahora_ms)
+    }
+}
+
 /// Corre `f` en un hilo y espera como mucho `limite`. None si no terminó a tiempo (el hilo queda; el proceso lo cierra al salir).
 pub fn con_limite<T: Send + 'static>(limite: Duration, f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
     let (tx, rx) = std::sync::mpsc::channel();
@@ -426,6 +444,24 @@ segunda" });
         let viva = aviso_de("s1", pedido, false);
         assert!(!notificacion_redundante(&aviso_de("s1", pedido, false), &[&viva]), "un PermissionRequest nunca sobra");
         assert!(!notificacion_redundante(&aviso_de("", None, true), &[&aviso_de("", pedido, false)]), "sin sesión no se puede emparejar");
+    }
+
+    #[test]
+    fn el_plazo_descuenta_lo_que_ya_paso_desde_que_arranco_el_hook() {
+        let p = Plazo::desde(1_000, 300);
+        assert_eq!(p.restante_ms(1_000), 300_000);
+        assert_eq!(p.restante_ms(4_000), 297_000);
+        assert_eq!(p.restante_ms(301_000), 0);
+    }
+
+    #[test]
+    fn el_plazo_vencido_o_con_reloj_atrasado_no_da_negativos_ni_desbordes() {
+        let p = Plazo::desde(1_000, 300);
+        assert_eq!(p.restante_ms(999_999), 0);
+        assert_eq!(p.restante_ms(0), 301_000);
+        assert_eq!(Plazo::desde(1_000, 0).restante_ms(1_000), 0);
+        assert_eq!(Plazo::desde(u64::MAX - 5, 300).restante_ms(u64::MAX - 5), 5);
+        assert_eq!(Plazo::desde(0, u64::MAX).restante_ms(0), u64::MAX);
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //! ese espera la decisión de la tarjeta (con tope) y, ante cualquier problema, no decide nada.
 
 use crate::aviso::{Aviso, Contexto, construir_aviso};
-use crate::permiso::{Decision, Pedido};
+use crate::permiso::{Decision, Pedido, Plazo};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Resultado {
@@ -23,17 +23,22 @@ pub trait Puertos {
     fn lanzar_popup(&self, aviso: &Aviso) -> bool;
     /// Entrega el aviso al popup que ya corre y espera la decisión (hasta el tope del pedido).
     /// None si no hay popup; Some(SinDecision) si lo recibió pero no hubo respuesta (tiempo, cierre, error).
-    fn pedir(&self, aviso: &Aviso, pedido: &Pedido) -> Option<Decision>;
-    /// Tras lanzar el popup: se engancha al pedido que ya está en su tarjeta y espera la decisión.
-    fn esperar_pedido(&self, pedido: &Pedido) -> Decision;
+    /// `restante_ms` es lo que queda del tope total del hook: la espera de la decisión no lo pasa.
+    fn pedir(&self, aviso: &Aviso, pedido: &Pedido, restante_ms: u64) -> Option<Decision>;
+    /// Tras lanzar el popup: se engancha al pedido que ya está en su tarjeta y espera la decisión, sin pasar del plazo
+    /// (los reintentos de enganche descuentan del mismo plazo).
+    fn esperar_pedido(&self, pedido: &Pedido, plazo: &Plazo) -> Decision;
+    /// Reloj monótono en milisegundos, para medir el tope total del hook.
+    fn ahora_ms(&self) -> u64;
 }
 
 pub fn procesar(crudo: &str, ctx: &Contexto, p: &dyn Puertos) -> Resultado {
+    let inicio_ms = p.ahora_ms();
     p.guardar_diagnostico(crudo);
     let Ok(entrada) = serde_json::from_str(crudo) else { return Resultado::Invalido };
     let Some(aviso) = construir_aviso(&entrada, ctx) else { return Resultado::Ignorado };
     if let Some(pedido) = aviso.pedido.filter(|p| p.botones) {
-        return Resultado::Decidido(decidir(&aviso, &pedido, p));
+        return Resultado::Decidido(decidir(&aviso, &pedido, p, inicio_ms));
     }
     if p.enviar(&aviso) {
         Resultado::Enviado
@@ -44,10 +49,11 @@ pub fn procesar(crudo: &str, ctx: &Contexto, p: &dyn Puertos) -> Resultado {
     }
 }
 
-fn decidir(aviso: &Aviso, pedido: &Pedido, p: &dyn Puertos) -> Decision {
-    match p.pedir(aviso, pedido) {
+fn decidir(aviso: &Aviso, pedido: &Pedido, p: &dyn Puertos, inicio_ms: u64) -> Decision {
+    let plazo = Plazo::desde(inicio_ms, pedido.espera_segundos);
+    match p.pedir(aviso, pedido, plazo.restante_ms(p.ahora_ms())) {
         Some(d) => d,
-        None if p.lanzar_popup(aviso) => p.esperar_pedido(pedido),
+        None if p.lanzar_popup(aviso) && plazo.restante_ms(p.ahora_ms()) > 0 => p.esperar_pedido(pedido, &plazo),
         None => Decision::SinDecision,
     }
 }
@@ -57,6 +63,8 @@ fn decidir(aviso: &Aviso, pedido: &Pedido, p: &dyn Puertos) -> Decision {
 // - Ignorado: evento sin aviso -> no envía; igual guarda el diagnóstico.
 // - Sin popup: lo lanza UNA vez con el aviso y sale, sin reintentar ni esperar.
 // - El lanzamiento falla -> Error.
+// - Un solo tope desde que arranca el hook: pedir, lanzar el popup y los reintentos de enganche descuentan del mismo plazo;
+//   si lanzar se come todo el plazo, no espera más.
 // - PermissionRequest con botones: popup vivo -> espera su decisión; sin popup -> lo lanza y se engancha; sin popup y
 //   sin poder lanzarlo, sin respuesta, con respuesta rota o vencida -> SinDecision (el diálogo normal de Claude Code).
 // - PermissionRequest sin botones (preguntas, planes, espera 0) y el resto de los eventos: no esperan nada.
@@ -75,7 +83,12 @@ mod tests {
         /// Lo que contesta el popup vivo a un pedido.
         respuesta: Decision,
         pedidos: RefCell<Vec<(Aviso, Pedido)>>,
-        esperados: RefCell<Vec<Pedido>>,
+        esperados: RefCell<Vec<(Pedido, u64)>>,
+        /// Reloj falso, en ms; lanzar el popup lo adelanta `tarda_en_lanzar_ms`.
+        reloj: Cell<u64>,
+        tarda_en_lanzar_ms: u64,
+        /// Los `restante_ms` con que se pidió la decisión.
+        restantes: RefCell<Vec<u64>>,
         /// Lo que contesta el popup recién lanzado.
         respuesta_tras_lanzar: Decision,
     }
@@ -91,6 +104,9 @@ mod tests {
                 respuesta: Decision::SinDecision,
                 pedidos: RefCell::new(vec![]),
                 esperados: RefCell::new(vec![]),
+                reloj: Cell::new(500),
+                tarda_en_lanzar_ms: 0,
+                restantes: RefCell::new(vec![]),
                 respuesta_tras_lanzar: Decision::SinDecision,
             }
         }
@@ -105,16 +121,21 @@ mod tests {
             self.popup_vivo
         }
         fn lanzar_popup(&self, aviso: &Aviso) -> bool {
+            self.reloj.set(self.reloj.get() + self.tarda_en_lanzar_ms);
             self.lanzados.borrow_mut().push(aviso.clone());
             self.lanza_ok
         }
-        fn pedir(&self, aviso: &Aviso, pedido: &Pedido) -> Option<Decision> {
+        fn pedir(&self, aviso: &Aviso, pedido: &Pedido, restante_ms: u64) -> Option<Decision> {
+            self.restantes.borrow_mut().push(restante_ms);
             self.pedidos.borrow_mut().push((aviso.clone(), *pedido));
             self.popup_vivo.then_some(self.respuesta)
         }
-        fn esperar_pedido(&self, pedido: &Pedido) -> Decision {
-            self.esperados.borrow_mut().push(*pedido);
+        fn esperar_pedido(&self, pedido: &Pedido, plazo: &Plazo) -> Decision {
+            self.esperados.borrow_mut().push((*pedido, plazo.restante_ms(self.reloj.get())));
             self.respuesta_tras_lanzar
+        }
+        fn ahora_ms(&self) -> u64 {
+            self.reloj.get()
         }
     }
 
@@ -205,7 +226,38 @@ mod tests {
         assert_eq!(procesar(PERMISO, &ctx(), &f), Resultado::Decidido(Decision::Rechazar));
         assert_eq!(f.lanzados.borrow().len(), 1);
         assert_eq!(f.lanzados.borrow()[0].pedido, Some(Pedido { id: 1, botones: true, completa: true, espera_segundos: 300 }));
-        assert_eq!(*f.esperados.borrow(), vec![Pedido { id: 1, botones: true, completa: true, espera_segundos: 300 }]);
+        assert_eq!(*f.esperados.borrow(), vec![(Pedido { id: 1, botones: true, completa: true, espera_segundos: 300 }, 300_000)]);
+    }
+
+    #[test]
+    fn la_espera_de_la_decision_cuenta_desde_que_arranco_el_hook() {
+        let f = Falso::nuevo(true, true);
+        procesar(PERMISO, &ctx(), &f);
+        assert_eq!(*f.restantes.borrow(), vec![300_000]);
+    }
+
+    #[test]
+    fn lanzar_el_popup_descuenta_del_mismo_plazo() {
+        let f = Falso { tarda_en_lanzar_ms: 3_000, ..Falso::nuevo(false, true) };
+        procesar(PERMISO, &ctx(), &f);
+        let esperados = f.esperados.borrow();
+        assert_eq!(esperados.len(), 1);
+        assert_eq!(esperados[0].1, 297_000);
+    }
+
+    #[test]
+    fn la_espera_mas_larga_que_el_hook_se_topa_antes_de_contar() {
+        let c = Contexto { permiso_espera_segundos: 5_000, ..ctx() };
+        let f = Falso::nuevo(true, true);
+        procesar(PERMISO, &c, &f);
+        assert_eq!(*f.restantes.borrow(), vec![340_000]);
+    }
+
+    #[test]
+    fn si_lanzar_el_popup_se_come_todo_el_plazo_no_espera_mas() {
+        let f = Falso { tarda_en_lanzar_ms: 300_000, respuesta_tras_lanzar: Decision::Permitir, ..Falso::nuevo(false, true) };
+        assert_eq!(procesar(PERMISO, &ctx(), &f), Resultado::Decidido(Decision::SinDecision));
+        assert_eq!(f.esperados.borrow().len(), 0);
     }
 
     #[test]

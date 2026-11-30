@@ -4,7 +4,7 @@
 use crate::pendientes::{Esperado, PENDIENTES};
 use crate::permiso::{self, Decision};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{CloseHandle, ERROR_MORE_DATA, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_NONE, FlushFileBuffers, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
@@ -17,6 +17,8 @@ use windows::core::{PCWSTR, w};
 
 const NOMBRE: PCWSTR = w!(r"\\.\pipe\claude-notif");
 const CONFIRMADO: u8 = 1;
+/// Cuánto espera el hook la confirmación de un popup que recibió el mensaje: un popup colgado no cuelga al hook.
+const CONFIRMACION_MAX: Duration = Duration::from_secs(5);
 /// Cada cuánto el hilo que espera una decisión mira si el hook sigue del otro lado.
 const REBANADA: Duration = Duration::from_secs(1);
 
@@ -32,12 +34,28 @@ fn conectar() -> Option<HANDLE> {
     }
 }
 
-/// Escribe el mensaje y espera la confirmación del popup. false si no lo aceptó.
-fn entregar(h: HANDLE, datos: &[u8]) -> bool {
-    unsafe {
+/// Qué pasó al entregarle un mensaje al popup.
+enum Entrega {
+    Confirmada,
+    Rechazada,
+    /// No confirmó a tiempo. El handle no se cierra: un hilo sigue leyendo y cerrarlo trabaría al hook (el proceso sale enseguida).
+    Colgada,
+}
+
+/// Escribe el mensaje y espera, como mucho `limite`, la confirmación del popup.
+fn entregar(h: HANDLE, datos: &[u8], limite: Duration) -> Entrega {
+    let escrito = unsafe {
         let mut n = 0u32;
-        let escrito = WriteFile(h, Some(datos), Some(&mut n), None).is_ok() && n as usize == datos.len();
-        escrito && leer_byte(h) == Some(CONFIRMADO)
+        WriteFile(h, Some(datos), Some(&mut n), None).is_ok() && n as usize == datos.len()
+    };
+    if !escrito {
+        return Entrega::Rechazada;
+    }
+    let crudo = h.0 as isize;
+    match permiso::con_limite(limite, move || leer_byte(HANDLE(crudo as _))) {
+        Some(Some(CONFIRMADO)) => Entrega::Confirmada,
+        Some(_) => Entrega::Rechazada,
+        None => Entrega::Colgada,
     }
 }
 
@@ -55,23 +73,37 @@ fn leer_byte(h: HANDLE) -> Option<u8> {
 /// Manda un mensaje al popup y espera su confirmación. false si no hay popup o no lo aceptó.
 pub fn enviar(datos: &[u8]) -> bool {
     let Some(h) = conectar() else { return false };
-    let confirmado = entregar(h, datos);
-    cerrar(h);
-    confirmado
+    match entregar(h, datos, CONFIRMACION_MAX) {
+        Entrega::Confirmada => {
+            cerrar(h);
+            true
+        }
+        Entrega::Rechazada => {
+            cerrar(h);
+            false
+        }
+        Entrega::Colgada => false,
+    }
 }
 
-/// Manda un mensaje que pide una decisión y espera hasta `espera_segundos` el byte con la respuesta.
+/// Manda un mensaje que pide una decisión y espera como mucho `restante_ms` (confirmación incluida) el byte con la respuesta.
 /// None: el popup no lo aceptó (no hay popup, se está cerrando). Some(SinDecision): lo aceptó pero no hubo respuesta
 /// a tiempo, el popup se cerró o la respuesta no se entiende. Sin decisión, Claude Code muestra su diálogo normal.
-pub fn pedir(datos: &[u8], espera_segundos: u64) -> Option<Decision> {
+pub fn pedir(datos: &[u8], restante_ms: u64) -> Option<Decision> {
+    let inicio = Instant::now();
+    let limite = Duration::from_millis(restante_ms);
     let h = conectar()?;
-    if !entregar(h, datos) {
-        cerrar(h);
-        return None;
+    match entregar(h, datos, CONFIRMACION_MAX.min(limite)) {
+        Entrega::Confirmada => {}
+        Entrega::Rechazada => {
+            cerrar(h);
+            return None;
+        }
+        Entrega::Colgada => return Some(Decision::SinDecision),
     }
     let crudo = h.0 as isize;
     // Con tiempo vencido el handle no se cierra: el hilo sigue leyendo y el proceso termina enseguida.
-    let leido = permiso::con_limite(Duration::from_secs(espera_segundos), move || leer_byte(HANDLE(crudo as _))).flatten();
+    let leido = permiso::con_limite(limite.saturating_sub(inicio.elapsed()), move || leer_byte(HANDLE(crudo as _))).flatten();
     if leido.is_some() {
         cerrar(h);
     }
