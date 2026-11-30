@@ -139,6 +139,12 @@ impl Popup {
         if chat_al_frente(&aviso) {
             return;
         }
+        // Sin interrupciones (pantalla completa, bloqueada, No molestar): solo la entrada del Centro, sin tarjeta ni sonido.
+        // No se toca el timer de inactividad: si no hay nada más, el popup se cierra solo.
+        if !crate::no_molestar::mostrar_tarjeta(super::no_molestar::estado_usuario(), super::no_molestar::perfil_no_molestar()) {
+            super::toast::enviar(&aviso, &uri::armar(&aviso.cwd, &aviso.sesion, aviso.abrir_chat, &aviso.origen));
+            return;
+        }
         // Se dibuja antes de sacar la tarjeta vieja de la misma sesión: si el dibujo falla, la vieja queda.
         let t = match self.g.dibujar(&aviso, super::enfasis()).and_then(|d| self.armar_visuales(aviso, d)) {
             Ok(t) => t,
