@@ -18,7 +18,7 @@ mod turno;
 mod uri;
 mod win;
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::windows::process::CommandExt;
 
 struct PuertosReales;
@@ -33,6 +33,17 @@ impl hook::Puertos for PuertosReales {
         let Ok(datos) = serde_json::to_vec(aviso) else { return false };
         let _ = std::fs::write(win::dir_temp().join("ultimo-aviso.json"), &datos); // diagnóstico: qué origen se detectó
         win::pipe::enviar(&datos)
+    }
+    fn pedir(&self, aviso: &aviso::Aviso, pedido: &permiso::Pedido) -> Option<permiso::Decision> {
+        let datos = serde_json::to_vec(aviso).ok()?;
+        let _ = std::fs::write(win::dir_temp().join("ultimo-aviso.json"), &datos);
+        win::pipe::pedir(&datos, pedido.espera_segundos)
+    }
+    fn esperar_pedido(&self, pedido: &permiso::Pedido) -> permiso::Decision {
+        let Ok(datos) = serde_json::to_vec(&permiso::Espera { esperar: pedido.id }) else { return permiso::Decision::SinDecision };
+        // El popup recién lanzado tarda un momento en abrir el pipe: se reintenta, con tope (~4 s).
+        arranque::con_reintentos(40, 100, &|| win::pipe::pedir(&datos, pedido.espera_segundos), &|ms| std::thread::sleep(std::time::Duration::from_millis(ms)))
+            .unwrap_or(permiso::Decision::SinDecision)
     }
     fn lanzar_popup(&self, aviso: &aviso::Aviso) -> bool {
         const DETACHED_PROCESS: u32 = 0x0000_0008;
@@ -81,7 +92,14 @@ fn correr_hook() {
         permiso_espera_segundos: prefs.permiso_espera_segundos,
         id_pedido: nuevo_id_pedido(),
     };
-    hook::procesar(&crudo, &ctx, &PuertosReales);
+    // Un permiso decidido desde la tarjeta se contesta por stdout; sin decisión no se imprime nada.
+    if let hook::Resultado::Decidido(d) = hook::procesar(&crudo, &ctx, &PuertosReales) {
+        if let Some(salida) = d.salida_hook() {
+            let mut out = std::io::stdout();
+            let _ = out.write_all(salida.as_bytes());
+            let _ = out.flush();
+        }
+    }
 }
 
 fn main() {

@@ -1,7 +1,9 @@
 //! Named pipe hook -> popup. El popup duerme bloqueado en ConnectNamedPipe: cero CPU mientras no llega nada.
 //! El aviso cuenta como entregado solo cuando el popup confirma (1 byte): si se está cerrando, no confirma.
 
+use crate::permiso::{self, Decision};
 use std::sync::Arc;
+use std::time::Duration;
 use windows::Win32::Foundation::{CloseHandle, ERROR_MORE_DATA, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_NONE, FlushFileBuffers, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
@@ -15,26 +17,62 @@ use windows::core::{PCWSTR, w};
 const NOMBRE: PCWSTR = w!(r"\\.\pipe\claude-notif");
 const CONFIRMADO: u8 = 1;
 
-/// Manda un mensaje al popup y espera su confirmación. false si no hay popup o no lo aceptó.
-pub fn enviar(datos: &[u8]) -> bool {
+/// Abre el pipe del popup (esperando un poco si todas las instancias están ocupadas).
+fn conectar() -> Option<HANDLE> {
     unsafe {
         let abrir = || CreateFileW(NOMBRE, (GENERIC_READ | GENERIC_WRITE).0, FILE_SHARE_NONE, None, OPEN_EXISTING, FILE_FLAGS_AND_ATTRIBUTES(0), None);
-        let h = match abrir() {
-            Ok(h) => h,
-            // Todas las instancias ocupadas: esperar un poco a que se libere una.
-            Err(_) if WaitNamedPipeW(NOMBRE, 300).as_bool() => match abrir() {
-                Ok(h) => h,
-                Err(_) => return false,
-            },
-            Err(_) => return false,
-        };
+        match abrir() {
+            Ok(h) => Some(h),
+            Err(_) if WaitNamedPipeW(NOMBRE, 300).as_bool() => abrir().ok(),
+            Err(_) => None,
+        }
+    }
+}
+
+/// Escribe el mensaje y espera la confirmación del popup. false si no lo aceptó.
+fn entregar(h: HANDLE, datos: &[u8]) -> bool {
+    unsafe {
         let mut n = 0u32;
         let escrito = WriteFile(h, Some(datos), Some(&mut n), None).is_ok() && n as usize == datos.len();
-        let mut respuesta = [0u8; 1];
-        let confirmado = escrito && ReadFile(h, Some(&mut respuesta), Some(&mut n), None).is_ok() && n == 1 && respuesta[0] == CONFIRMADO;
-        let _ = CloseHandle(h);
-        confirmado
+        escrito && leer_byte(h) == Some(CONFIRMADO)
     }
+}
+
+fn leer_byte(h: HANDLE) -> Option<u8> {
+    let (mut b, mut n) = ([0u8; 1], 0u32);
+    (unsafe { ReadFile(h, Some(&mut b), Some(&mut n), None) }.is_ok() && n == 1).then_some(b[0])
+}
+
+/// Manda un mensaje al popup y espera su confirmación. false si no hay popup o no lo aceptó.
+pub fn enviar(datos: &[u8]) -> bool {
+    let Some(h) = conectar() else { return false };
+    let confirmado = entregar(h, datos);
+    unsafe {
+        let _ = CloseHandle(h);
+    }
+    confirmado
+}
+
+/// Manda un mensaje que pide una decisión y espera hasta `espera_segundos` el byte con la respuesta.
+/// None: el popup no lo aceptó (no hay popup, se está cerrando). Some(SinDecision): lo aceptó pero no hubo respuesta
+/// a tiempo, el popup se cerró o la respuesta no se entiende. Sin decisión, Claude Code muestra su diálogo normal.
+pub fn pedir(datos: &[u8], espera_segundos: u64) -> Option<Decision> {
+    let h = conectar()?;
+    if !entregar(h, datos) {
+        unsafe {
+            let _ = CloseHandle(h);
+        }
+        return None;
+    }
+    let crudo = h.0 as isize;
+    // Con tiempo vencido el handle no se cierra: el hilo sigue leyendo y el proceso termina enseguida.
+    let leido = permiso::con_limite(Duration::from_secs(espera_segundos), move || leer_byte(HANDLE(crudo as _))).flatten();
+    if leido.is_some() {
+        unsafe {
+            let _ = CloseHandle(h);
+        }
+    }
+    Some(leido.map_or(Decision::SinDecision, Decision::desde_byte))
 }
 
 fn crear_instancia() -> HANDLE {

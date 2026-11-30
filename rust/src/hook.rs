@@ -1,6 +1,8 @@
-//! Hook de Claude Code: stdin -> aviso -> popup. Nunca espera al popup: Claude Code no se frena.
+//! Hook de Claude Code: stdin -> aviso -> popup. Nunca espera al popup, salvo un PermissionRequest con botones:
+//! ese espera la decisión de la tarjeta (con tope) y, ante cualquier problema, no decide nada.
 
 use crate::aviso::{Aviso, Contexto, construir_aviso};
+use crate::permiso::{Decision, Pedido};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Resultado {
@@ -9,6 +11,8 @@ pub enum Resultado {
     Invalido,
     Ignorado,
     Error,
+    /// PermissionRequest con botones: lo que hay que contestarle a Claude Code.
+    Decidido(Decision),
 }
 
 pub trait Puertos {
@@ -17,12 +21,20 @@ pub trait Puertos {
     fn enviar(&self, aviso: &Aviso) -> bool;
     /// Lanza un popup nuevo con el aviso de arranque, sin esperarlo.
     fn lanzar_popup(&self, aviso: &Aviso) -> bool;
+    /// Entrega el aviso al popup que ya corre y espera la decisión (hasta el tope del pedido).
+    /// None si no hay popup; Some(SinDecision) si lo recibió pero no hubo respuesta (tiempo, cierre, error).
+    fn pedir(&self, aviso: &Aviso, pedido: &Pedido) -> Option<Decision>;
+    /// Tras lanzar el popup: se engancha al pedido que ya está en su tarjeta y espera la decisión.
+    fn esperar_pedido(&self, pedido: &Pedido) -> Decision;
 }
 
 pub fn procesar(crudo: &str, ctx: &Contexto, p: &dyn Puertos) -> Resultado {
     p.guardar_diagnostico(crudo);
     let Ok(entrada) = serde_json::from_str(crudo) else { return Resultado::Invalido };
     let Some(aviso) = construir_aviso(&entrada, ctx) else { return Resultado::Ignorado };
+    if let Some(pedido) = aviso.pedido.filter(|p| p.botones) {
+        return Resultado::Decidido(decidir(&aviso, &pedido, p));
+    }
     if p.enviar(&aviso) {
         Resultado::Enviado
     } else if p.lanzar_popup(&aviso) {
@@ -32,11 +44,22 @@ pub fn procesar(crudo: &str, ctx: &Contexto, p: &dyn Puertos) -> Resultado {
     }
 }
 
+fn decidir(aviso: &Aviso, pedido: &Pedido, p: &dyn Puertos) -> Decision {
+    match p.pedir(aviso, pedido) {
+        Some(d) => d,
+        None if p.lanzar_popup(aviso) => p.esperar_pedido(pedido),
+        None => Decision::SinDecision,
+    }
+}
+
 // Modos de falla:
 // - Vacío / forma incorrecta: stdin vacío o JSON roto -> Invalido, no envía ni lanza.
 // - Ignorado: evento sin aviso -> no envía; igual guarda el diagnóstico.
 // - Sin popup: lo lanza UNA vez con el aviso y sale, sin reintentar ni esperar.
 // - El lanzamiento falla -> Error.
+// - PermissionRequest con botones: popup vivo -> espera su decisión; sin popup -> lo lanza y se engancha; sin popup y
+//   sin poder lanzarlo, sin respuesta, con respuesta rota o vencida -> SinDecision (el diálogo normal de Claude Code).
+// - PermissionRequest sin botones (preguntas, planes, espera 0) y el resto de los eventos: no esperan nada.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -48,11 +71,27 @@ mod tests {
         popup_vivo: bool,
         lanzados: RefCell<Vec<Aviso>>,
         lanza_ok: bool,
+        /// Lo que contesta el popup vivo a un pedido.
+        respuesta: Decision,
+        pedidos: RefCell<Vec<(Aviso, Pedido)>>,
+        esperados: RefCell<Vec<Pedido>>,
+        /// Lo que contesta el popup recién lanzado.
+        respuesta_tras_lanzar: Decision,
     }
 
     impl Falso {
         fn nuevo(popup_vivo: bool, lanza_ok: bool) -> Self {
-            Falso { diagnosticos: RefCell::new(vec![]), envios: Cell::new(0), popup_vivo, lanzados: RefCell::new(vec![]), lanza_ok }
+            Falso {
+                diagnosticos: RefCell::new(vec![]),
+                envios: Cell::new(0),
+                popup_vivo,
+                lanzados: RefCell::new(vec![]),
+                lanza_ok,
+                respuesta: Decision::SinDecision,
+                pedidos: RefCell::new(vec![]),
+                esperados: RefCell::new(vec![]),
+                respuesta_tras_lanzar: Decision::SinDecision,
+            }
         }
     }
 
@@ -67,6 +106,14 @@ mod tests {
         fn lanzar_popup(&self, aviso: &Aviso) -> bool {
             self.lanzados.borrow_mut().push(aviso.clone());
             self.lanza_ok
+        }
+        fn pedir(&self, aviso: &Aviso, pedido: &Pedido) -> Option<Decision> {
+            self.pedidos.borrow_mut().push((aviso.clone(), *pedido));
+            self.popup_vivo.then_some(self.respuesta)
+        }
+        fn esperar_pedido(&self, pedido: &Pedido) -> Decision {
+            self.esperados.borrow_mut().push(*pedido);
+            self.respuesta_tras_lanzar
         }
     }
 
@@ -135,5 +182,69 @@ mod tests {
 
         let largo = Falso::nuevo(true, true);
         assert_eq!(procesar(crudo, &con_ahora(t0 + 252_000), &largo), Resultado::Enviado);
+    }
+
+    const PERMISO: &str = r#"{"hook_event_name":"PermissionRequest","session_id":"a-1","cwd":"C:/r/ordenes","tool_name":"Bash","tool_input":{"command":"git push"}}"#;
+
+    #[test]
+    fn el_permiso_con_el_popup_vivo_espera_y_devuelve_la_decision() {
+        for d in [Decision::Permitir, Decision::Rechazar, Decision::SinDecision] {
+            let f = Falso { respuesta: d, ..Falso::nuevo(true, true) };
+            assert_eq!(procesar(PERMISO, &ctx(), &f), Resultado::Decidido(d));
+            let pedidos = f.pedidos.borrow();
+            assert_eq!(pedidos.len(), 1);
+            assert_eq!((pedidos[0].0.resumen.as_str(), pedidos[0].1.id, pedidos[0].1.espera_segundos), ("git push", 1, 300));
+            assert_eq!((f.envios.get(), f.lanzados.borrow().len(), f.esperados.borrow().len()), (0, 0, 0));
+        }
+    }
+
+    #[test]
+    fn el_permiso_sin_popup_lo_lanza_y_se_engancha_al_pedido() {
+        let f = Falso { respuesta_tras_lanzar: Decision::Rechazar, ..Falso::nuevo(false, true) };
+        assert_eq!(procesar(PERMISO, &ctx(), &f), Resultado::Decidido(Decision::Rechazar));
+        assert_eq!(f.lanzados.borrow().len(), 1);
+        assert_eq!(f.lanzados.borrow()[0].pedido, Some(Pedido { id: 1, botones: true, espera_segundos: 300 }));
+        assert_eq!(*f.esperados.borrow(), vec![Pedido { id: 1, botones: true, espera_segundos: 300 }]);
+    }
+
+    #[test]
+    fn el_permiso_sin_popup_que_no_se_puede_lanzar_no_decide_y_no_espera() {
+        let f = Falso::nuevo(false, false);
+        assert_eq!(procesar(PERMISO, &ctx(), &f), Resultado::Decidido(Decision::SinDecision));
+        assert_eq!((f.lanzados.borrow().len(), f.esperados.borrow().len()), (1, 0));
+    }
+
+    #[test]
+    fn el_permiso_sin_botones_avisa_pero_no_espera() {
+        let crudo = r#"{"hook_event_name":"PermissionRequest","session_id":"a-1","cwd":"C:/r/ordenes","tool_name":"AskUserQuestion","tool_input":{"questions":[]}}"#;
+        let f = Falso::nuevo(true, true);
+        assert_eq!(procesar(crudo, &ctx(), &f), Resultado::Enviado);
+        assert_eq!((f.envios.get(), f.pedidos.borrow().len()), (1, 0));
+        let f = Falso::nuevo(false, true);
+        assert_eq!(procesar(crudo, &ctx(), &f), Resultado::Lanzado);
+        assert_eq!(f.esperados.borrow().len(), 0);
+    }
+
+    #[test]
+    fn con_espera_cero_el_permiso_no_espera() {
+        let c = Contexto { permiso_espera_segundos: 0, ..ctx() };
+        let f = Falso::nuevo(true, true);
+        assert_eq!(procesar(PERMISO, &c, &f), Resultado::Enviado);
+        assert_eq!(f.pedidos.borrow().len(), 0);
+    }
+
+    #[test]
+    fn el_permission_prompt_de_notification_no_avisa_ni_espera() {
+        let f = Falso::nuevo(true, true);
+        let crudo = r#"{"hook_event_name":"Notification","notification_type":"permission_prompt","message":"x","cwd":"C:/r/a"}"#;
+        assert_eq!(procesar(crudo, &ctx(), &f), Resultado::Ignorado);
+        assert_eq!((f.envios.get(), f.pedidos.borrow().len(), f.lanzados.borrow().len()), (0, 0, 0));
+    }
+
+    #[test]
+    fn un_permiso_roto_no_decide_nada() {
+        let f = Falso::nuevo(true, true);
+        assert_eq!(procesar(r#"{"hook_event_name":"PermissionRequest""#, &ctx(), &f), Resultado::Invalido);
+        assert_eq!(f.pedidos.borrow().len(), 0);
     }
 }

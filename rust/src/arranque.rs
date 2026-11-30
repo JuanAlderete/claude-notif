@@ -29,6 +29,19 @@ pub fn arrancar(tomar_control: &dyn Fn() -> bool, enviar: &dyn Fn() -> bool, esp
     Arranque::Fallo
 }
 
+/// Reintenta `f` hasta `intentos` veces, esperando `ms` entre una y otra. Para engancharse a un popup que todavía está arrancando.
+pub fn con_reintentos<T>(intentos: usize, ms: u64, f: &dyn Fn() -> Option<T>, esperar: &dyn Fn(u64)) -> Option<T> {
+    for intento in 0..intentos {
+        if intento > 0 {
+            esperar(ms);
+        }
+        if let Some(r) = f() {
+            return Some(r);
+        }
+    }
+    None
+}
+
 // Modos de falla:
 // - Sin otro popup: toma el control sin enviar.
 // - Otro popup que confirma: reenvía y termina.
@@ -66,5 +79,47 @@ mod tests {
         let esperado = Cell::new(0u64);
         assert_eq!(arrancar(&|| { intentos.set(intentos.get() + 1); false }, &|| false, &|ms| esperado.set(esperado.get() + ms)), Arranque::Fallo);
         assert_eq!((intentos.get(), esperado.get()), (1 + REINTENTOS, REINTENTOS as u64 * ESPERA_MS));
+    }
+
+    #[test]
+    fn con_reintentos_devuelve_el_primer_exito_sin_esperar() {
+        let esperas = Cell::new(0);
+        assert_eq!(con_reintentos(5, 100, &|| Some(7), &|_| esperas.set(esperas.get() + 1)), Some(7));
+        assert_eq!(esperas.get(), 0);
+    }
+
+    #[test]
+    fn con_reintentos_espera_entre_intentos_hasta_que_sale() {
+        let llamadas = Cell::new(0);
+        let esperado = Cell::new(0u64);
+        let f = || {
+            llamadas.set(llamadas.get() + 1);
+            (llamadas.get() == 3).then_some("ok")
+        };
+        assert_eq!(con_reintentos(5, 100, &f, &|ms| esperado.set(esperado.get() + ms)), Some("ok"));
+        assert_eq!((llamadas.get(), esperado.get()), (3, 200));
+    }
+
+    #[test]
+    fn con_reintentos_se_rinde_tras_los_intentos() {
+        let llamadas = Cell::new(0);
+        let esperado = Cell::new(0u64);
+        let f = || {
+            llamadas.set(llamadas.get() + 1);
+            None::<u8>
+        };
+        assert_eq!(con_reintentos(4, 50, &f, &|ms| esperado.set(esperado.get() + ms)), None);
+        assert_eq!((llamadas.get(), esperado.get()), (4, 150));
+    }
+
+    #[test]
+    fn con_reintentos_sin_intentos_no_llama_a_nada() {
+        let llamadas = Cell::new(0);
+        let f = || {
+            llamadas.set(1);
+            Some(1)
+        };
+        assert_eq!(con_reintentos(0, 50, &f, &|_| {}), None);
+        assert_eq!(llamadas.get(), 0);
     }
 }
