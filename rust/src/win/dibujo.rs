@@ -2,6 +2,7 @@
 //! DirectComposition. Moverla, hacerla aparecer o desaparecer lo hace el compositor (DWM) en la GPU.
 
 use crate::animacion::muestras;
+use crate::botones::{self, Boton};
 use crate::aviso::{Aviso, Estado};
 use crate::color::{self, GRIS_TARJETA, MONOGRAMAS, Rgb, TEXTO};
 use windows::Foundation::Numerics::Matrix3x2;
@@ -20,6 +21,7 @@ use windows::core::{Interface, PCWSTR, Result, w};
 pub const ANCHO: f32 = 356.0;
 pub const MARGEN: f32 = 24.0; // lugar para la sombra alrededor de la tarjeta
 pub const RADIO: f32 = 10.0;
+const RADIO_BOTON: f32 = 7.0;
 pub const CERRAR: f32 = 22.0; // lado de la superficie del botón ✕
 const TEXTO_X: f32 = 61.0;
 const TEXTO_ANCHO: f32 = ANCHO - TEXTO_X - 14.0;
@@ -43,6 +45,8 @@ pub struct Dibujo {
     pub alto: f32,
     pub cuerpo: IDCompositionSurface,
     pub cerrar: IDCompositionSurface,
+    /// Realce de cada botón (Permitir, Rechazar) bajo el mouse; solo en una tarjeta con botones.
+    pub realce_botones: Option<[IDCompositionSurface; 2]>,
 }
 
 fn color(c: Rgb, a: f32) -> D2D1_COLOR_F {
@@ -164,7 +168,9 @@ impl Grafica {
             let alto_resumen = if aviso.resumen.is_empty() { 0.0 } else { (m.lineCount.min(MAX_LINEAS) as f32) * LINEA };
 
             let y_resumen = 12.0 + LINEA + 1.0 + LINEA + 1.0;
-            let alto = (y_resumen + alto_resumen).max(12.0 + 38.0) + 13.0;
+            let y_fin = (y_resumen + alto_resumen).max(12.0 + 38.0);
+            let con_botones = aviso.pedido.is_some_and(|p| p.botones);
+            let alto = if con_botones { botones::alto_con_botones(y_fin) } else { y_fin + 13.0 };
 
             let cuerpo = self.superficie(ANCHO + 2.0 * MARGEN, alto + 2.0 * MARGEN)?;
             self.pintar(&cuerpo, |dc| {
@@ -231,6 +237,26 @@ impl Grafica {
                 if alto_resumen > 0.0 {
                     dc.DrawTextLayout(D2D_POINT_2F { x: tx, y: MARGEN + y_resumen }, &resumen, &pincel(c_secundario)?, D2D1_DRAW_TEXT_OPTIONS_CLIP);
                 }
+                if con_botones {
+                    let f_boton = self.formato(13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?;
+                    f_boton.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+                    f_boton.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+                    let y = MARGEN + botones::y_fila(alto);
+                    for b in Boton::AMBOS {
+                        let x = MARGEN + b.x();
+                        let (relleno, letra) = match b {
+                            Boton::Permitir => (color(Rgb(255, 255, 255), 0.94), color(Rgb(0x1C, 0x1C, 0x1E), 1.0)),
+                            Boton::Rechazar => (color(Rgb(0, 0, 0), 0.26), color(TEXTO, 1.0)),
+                        };
+                        dc.FillRoundedRectangle(&redondeado(rect(x, y, botones::ANCHO, botones::ALTO), RADIO_BOTON), &pincel(relleno)?);
+                        if b == Boton::Rechazar {
+                            let borde = redondeado(rect(x + 0.5, y + 0.5, botones::ANCHO - 1.0, botones::ALTO - 1.0), RADIO_BOTON - 0.5);
+                            dc.DrawRoundedRectangle(&borde, &pincel(color(Rgb(255, 255, 255), 0.18))?, 1.0, None);
+                        }
+                        let rotulo = self.texto(b.texto(), &f_boton, botones::ANCHO, botones::ALTO, true)?;
+                        dc.DrawTextLayout(D2D_POINT_2F { x, y }, &rotulo, &pincel(letra)?, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                    }
+                }
 
                 Ok(())
             })?;
@@ -252,8 +278,20 @@ impl Grafica {
                 Ok(())
             })?;
 
-            Ok(Dibujo { alto, cuerpo, cerrar })
+            let realce_botones = if con_botones { Some([self.realce(Rgb(0, 0, 0), 0.12)?, self.realce(Rgb(255, 255, 255), 0.16)?]) } else { None };
+            Ok(Dibujo { alto, cuerpo, cerrar, realce_botones })
         }
+    }
+
+    /// Capa translúcida del tamaño de un botón: se pone encima cuando el mouse lo señala.
+    fn realce(&self, c: Rgb, opacidad: f32) -> Result<IDCompositionSurface> {
+        let s = self.superficie(botones::ANCHO, botones::ALTO)?;
+        self.pintar(&s, |dc| unsafe {
+            let forma = redondeado(rect(0.0, 0.0, botones::ANCHO, botones::ALTO), RADIO_BOTON);
+            dc.FillRoundedRectangle(&forma, &dc.CreateSolidColorBrush(&color(c, opacidad), None)?);
+            Ok(())
+        })?;
+        Ok(s)
     }
 
     /// Animación de DirectComposition: la curva muestreada en tramos; la corre el compositor, no nosotros.

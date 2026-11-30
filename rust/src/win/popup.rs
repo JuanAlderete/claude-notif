@@ -6,6 +6,7 @@ use super::pipe::Recepcion;
 use crate::animacion::{cubica_entrada, quintica_salida};
 use crate::aviso::{Aviso, Estado};
 use crate::arranque::{Arranque, arrancar};
+use crate::botones::{self, Boton};
 use crate::origen::Origen;
 use crate::pendientes::PENDIENTES;
 use crate::permiso::{Decision, Mensaje, Pedido, leer_mensaje};
@@ -60,6 +61,7 @@ thread_local! {
 enum Zona {
     Cuerpo,
     Cerrar,
+    Boton(Boton),
 }
 
 struct Tarjeta {
@@ -71,6 +73,8 @@ struct Tarjeta {
     raiz: IDCompositionVisual2,
     contenido: IDCompositionVisual2,
     cerrar: IDCompositionVisual2,
+    /// Realce de Permitir y Rechazar, ya ubicados sobre cada botón; solo en tarjetas con botones.
+    realce_botones: Option<[IDCompositionVisual2; 2]>,
 }
 
 struct Popup {
@@ -235,8 +239,20 @@ impl Popup {
             cerrar.SetContent(&d.cerrar)?;
             cerrar.SetOffsetX2(-8.0 * s)?;
             cerrar.SetOffsetY2(-8.0 * s)?;
+            let mut realce_botones = None;
+            if let Some(superficies) = &d.realce_botones {
+                let y = botones::y_fila(d.alto);
+                let armar = |i: usize| -> windows::core::Result<IDCompositionVisual2> {
+                    let v = self.g.dcomp.CreateVisual()?;
+                    v.SetContent(&superficies[i])?;
+                    v.SetOffsetX2(Boton::AMBOS[i].x() * s)?;
+                    v.SetOffsetY2(y * s)?;
+                    Ok(v)
+                };
+                realce_botones = Some([armar(0)?, armar(1)?]);
+            }
             self.siguiente_id = (self.siguiente_id + 1) & 0xFFFF;
-            Ok(Tarjeta { id: self.siguiente_id, espera: aviso.estado != Estado::Termino, aviso, alto: d.alto, top: f32::NAN, raiz, contenido, cerrar })
+            Ok(Tarjeta { id: self.siguiente_id, espera: aviso.estado != Estado::Termino, aviso, alto: d.alto, top: f32::NAN, raiz, contenido, cerrar, realce_botones })
         }
     }
 
@@ -396,28 +412,40 @@ impl Popup {
                 }
             }
         }
-        self.tarjetas
-            .iter()
-            .find(|t| x >= TARJETA_X && x <= TARJETA_X + ANCHO && y >= t.top - 2.0 && y <= t.top + t.alto)
-            .map(|t| (t.id, Zona::Cuerpo))
+        let t = self.tarjetas.iter().find(|t| x >= TARJETA_X && x <= TARJETA_X + ANCHO && y >= t.top - 2.0 && y <= t.top + t.alto)?;
+        let boton = t.realce_botones.as_ref().and_then(|_| botones::boton_en(x - TARJETA_X, y - t.top, t.alto));
+        Some((t.id, boton.map_or(Zona::Cuerpo, Zona::Boton)))
     }
 
     fn poner_hover(&mut self, nuevo: Option<(u32, Zona)>) {
-        let (antes, despues) = (self.hover.map(|h| h.0), nuevo.map(|n| n.0));
+        let antes = self.hover;
         self.hover = nuevo;
-        if antes == despues {
+        if antes == nuevo {
             return;
         }
         let busca = |id: u32| self.tarjetas.iter().find(|t| t.id == id);
+        let (id_antes, id_despues) = (antes.map(|h| h.0), nuevo.map(|n| n.0));
+        let realce = |h: Option<(u32, Zona)>| match h {
+            Some((id, Zona::Boton(b))) => busca(id).and_then(|t| t.realce_botones.as_ref()).map(|r| &r[b as usize]),
+            _ => None,
+        };
         unsafe {
-            if let Some(t) = antes.and_then(busca) {
-                let _ = t.contenido.RemoveVisual(&t.cerrar);
-                self.mover_y(&t.contenido, -2.0, 0.0, 150, quintica_salida);
+            if let (Some(v), Some(t)) = (realce(antes), id_antes.and_then(busca)) {
+                let _ = t.contenido.RemoveVisual(v);
             }
-            if let Some(t) = despues.and_then(busca) {
-                // insertAbove=false sin referencia = encima de todos los hermanos (con true quedaría detrás).
-                let _ = t.contenido.AddVisual(&t.cerrar, false, None);
-                self.mover_y(&t.contenido, 0.0, -2.0, 150, quintica_salida);
+            if id_antes != id_despues {
+                if let Some(t) = id_antes.and_then(busca) {
+                    let _ = t.contenido.RemoveVisual(&t.cerrar);
+                    self.mover_y(&t.contenido, -2.0, 0.0, 150, quintica_salida);
+                }
+                if let Some(t) = id_despues.and_then(busca) {
+                    // insertAbove=false sin referencia = encima de todos los hermanos (con true quedaría detrás).
+                    let _ = t.contenido.AddVisual(&t.cerrar, false, None);
+                    self.mover_y(&t.contenido, 0.0, -2.0, 150, quintica_salida);
+                }
+            }
+            if let (Some(v), Some(t)) = (realce(nuevo), id_despues.and_then(busca)) {
+                let _ = t.contenido.AddVisual(v, false, None);
             }
         }
         self.commit();
@@ -437,14 +465,17 @@ impl Popup {
 
     fn clic(&mut self, x: f32, y: f32) {
         let Some((id, zona)) = self.zona_en(x, y) else { return };
-        if zona == Zona::Cuerpo {
-            if let Some(t) = self.tarjetas.iter().find(|t| t.id == id) {
+        match (zona, self.tarjetas.iter().find(|t| t.id == id)) {
+            // El botón contesta primero: al sacar la tarjeta, la salida ya no puede pisar la decisión.
+            (Zona::Boton(b), Some(t)) => resolver(t.aviso.pedido, b.decision()),
+            (Zona::Cuerpo, Some(t)) => {
                 let d = uri::Destino { cwd: t.aviso.cwd.clone(), sesion: t.aviso.sesion.clone(), chat: t.aviso.abrir_chat, origen: t.aviso.origen.clone() };
                 unsafe {
                     let _ = AllowSetForegroundWindow(ASFW_ANY);
                 }
                 std::thread::spawn(move || super::abrir::abrir(&d));
             }
+            _ => {}
         }
         self.iniciar_salida(id, true);
     }

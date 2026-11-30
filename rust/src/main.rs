@@ -5,6 +5,7 @@ mod ajustes;
 mod animacion;
 mod arranque;
 mod aviso;
+mod botones;
 mod color;
 mod foco;
 mod origen;
