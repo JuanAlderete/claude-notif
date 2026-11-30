@@ -97,17 +97,49 @@ fn en_una_linea(texto: &str) -> String {
     texto.chars().take(MAX_ACCION).collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Qué va a hacer Claude, en una línea: el comando, el archivo, o la herramienta con su entrada compacta.
+fn cadena<'a>(entrada: Option<&'a Value>, clave: &str) -> Option<&'a str> {
+    entrada?.get(clave)?.as_str().filter(|t| !t.trim().is_empty())
+}
+
+/// Lo que dice la entrada de la herramienta, tal cual viene (sin colapsar espacios ni cortar). None: no hay un campo
+/// que la describa mejor que su JSON.
+fn texto_crudo(herramienta: &str, entrada: Option<&Value>) -> Option<String> {
+    let un_campo = |clave| cadena(entrada, clave).map(str::to_string);
+    match herramienta {
+        "Bash" => un_campo("command"),
+        "Edit" | "Write" | "MultiEdit" | "Read" => un_campo("file_path"),
+        "NotebookEdit" => un_campo("notebook_path"),
+        "WebFetch" => un_campo("url"),
+        "WebSearch" => un_campo("query"),
+        "Task" | "Agent" => un_campo("description"),
+        "Grep" | "Glob" => {
+            let patron = cadena(entrada, "pattern")?;
+            Some(match cadena(entrada, "path") {
+                Some(ruta) => format!("{patron} en {ruta}"),
+                None => patron.to_string(),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn plan_listo(entrada: Option<&Value>) -> String {
+    let primera = cadena(entrada, "plan").and_then(|p| p.lines().map(crate::aviso::limpiar_markdown).find(|l| !l.is_empty()));
+    match primera {
+        Some(l) => format!("Plan listo para revisar: {l}"),
+        None => "Plan listo para revisar".to_string(),
+    }
+}
+
+/// Qué va a hacer Claude, en una línea: el comando, el archivo, la pregunta, el plan, o la herramienta con su entrada compacta.
 pub fn resumen_accion(herramienta: &str, entrada: Option<&Value>) -> String {
     let nombre = if herramienta.is_empty() { "una herramienta" } else { herramienta };
-    let clave = match herramienta {
-        "Bash" => Some("command"),
-        "Edit" | "Write" | "MultiEdit" => Some("file_path"),
-        "NotebookEdit" => Some("notebook_path"),
-        _ => None,
+    let directo = match herramienta {
+        "ExitPlanMode" => Some(plan_listo(entrada)),
+        "AskUserQuestion" => Some(cadena(entrada.and_then(|e| e.get("questions")?.get(0)), "question").unwrap_or("Te hizo una pregunta").to_string()),
+        _ => texto_crudo(herramienta, entrada),
     };
-    let directo = clave.and_then(|k| entrada?.get(k)?.as_str()).map(en_una_linea).filter(|t| !t.is_empty());
-    if let Some(t) = directo {
+    if let Some(t) = directo.map(|t| en_una_linea(&t)).filter(|t| !t.is_empty()) {
         return t;
     }
     match entrada {
@@ -207,9 +239,74 @@ mod tests {
 
     #[test]
     fn otra_herramienta_muestra_su_nombre_y_la_entrada_compacta() {
-        assert_eq!(resumen_accion("WebFetch", Some(&json!({ "url": "https://a.b" }))), r#"WebFetch {"url":"https://a.b"}"#);
+        assert_eq!(resumen_accion("mcp__x__y", Some(&json!({ "q": "a" }))), r#"mcp__x__y {"q":"a"}"#);
+        assert_eq!(resumen_accion("WebFetch", Some(&json!({ "prompt": "resumí" }))), r#"WebFetch {"prompt":"resumí"}"#);
         assert_eq!(resumen_accion("Bash", Some(&json!({ "description": "sin comando" }))), r#"Bash {"description":"sin comando"}"#);
         assert_eq!(resumen_accion("Bash", Some(&json!({ "command": 5 }))), r#"Bash {"command":5}"#);
+    }
+
+    #[test]
+    fn la_pregunta_muestra_el_texto_de_la_primera_pregunta() {
+        let e = json!({ "questions": [{ "question": "¿Qué base usamos?", "options": [] }, { "question": "otra" }] });
+        assert_eq!(resumen_accion("AskUserQuestion", Some(&e)), "¿Qué base usamos?");
+        let e = json!({ "questions": [{ "question": "¿Sigo
+con esto?" }] });
+        assert_eq!(resumen_accion("AskUserQuestion", Some(&e)), "¿Sigo con esto?");
+    }
+
+    #[test]
+    fn la_pregunta_sin_texto_usa_el_texto_generico() {
+        for e in [json!({ "questions": [] }), json!({ "questions": [{ "question": "" }] }), json!({ "questions": [{ "question": 5 }] }), json!({ "questions": "x" }), json!({})] {
+            assert_eq!(resumen_accion("AskUserQuestion", Some(&e)), "Te hizo una pregunta", "{e}");
+        }
+        assert_eq!(resumen_accion("AskUserQuestion", None), "Te hizo una pregunta");
+    }
+
+    #[test]
+    fn el_plan_muestra_su_primera_linea_sin_markdown() {
+        let e = json!({ "plan": "
+
+## Plan: migrar **la base**
+
+1. paso uno" });
+        assert_eq!(resumen_accion("ExitPlanMode", Some(&e)), "Plan listo para revisar: Plan: migrar la base");
+        let e = json!({ "plan": "- Armar `el` índice
+segunda" });
+        assert_eq!(resumen_accion("ExitPlanMode", Some(&e)), "Plan listo para revisar: Armar el índice");
+    }
+
+    #[test]
+    fn el_plan_vacio_o_ausente_dice_solo_que_esta_listo() {
+        for e in [json!({ "plan": "" }), json!({ "plan": "  
+ 
+" }), json!({ "plan": 3 }), json!({})] {
+            assert_eq!(resumen_accion("ExitPlanMode", Some(&e)), "Plan listo para revisar", "{e}");
+        }
+        assert_eq!(resumen_accion("ExitPlanMode", None), "Plan listo para revisar");
+    }
+
+    #[test]
+    fn las_herramientas_de_red_y_busqueda_muestran_lo_que_piden() {
+        assert_eq!(resumen_accion("WebFetch", Some(&json!({ "url": "https://a.b/c", "prompt": "x" }))), "https://a.b/c");
+        assert_eq!(resumen_accion("WebFetch", Some(&json!({ "url": "https://d.e" }))), "https://d.e");
+        assert_eq!(resumen_accion("WebSearch", Some(&json!({ "query": "rust pipes" }))), "rust pipes");
+        assert_eq!(resumen_accion("WebSearch", Some(&json!({ "query": "" }))), r#"WebSearch {"query":""}"#);
+    }
+
+    #[test]
+    fn grep_y_glob_muestran_el_patron_y_la_ruta_si_hay() {
+        assert_eq!(resumen_accion("Grep", Some(&json!({ "pattern": "fn main", "path": "src" }))), "fn main en src");
+        assert_eq!(resumen_accion("Grep", Some(&json!({ "pattern": "TODO" }))), "TODO");
+        assert_eq!(resumen_accion("Glob", Some(&json!({ "pattern": "**/*.rs", "path": "C:/r" }))), "**/*.rs en C:/r");
+        assert_eq!(resumen_accion("Glob", Some(&json!({ "path": "C:/r" }))), r#"Glob {"path":"C:/r"}"#);
+    }
+
+    #[test]
+    fn read_muestra_la_ruta_y_las_tareas_su_descripcion() {
+        assert_eq!(resumen_accion("Read", Some(&json!({ "file_path": "C:/r/a b.rs", "limit": 5 }))), "C:/r/a b.rs");
+        assert_eq!(resumen_accion("Task", Some(&json!({ "description": "Buscar usos", "prompt": "largo" }))), "Buscar usos");
+        assert_eq!(resumen_accion("Agent", Some(&json!({ "description": "Revisar", "prompt": "largo" }))), "Revisar");
+        assert_eq!(resumen_accion("Task", Some(&json!({ "prompt": "solo" }))), r#"Task {"prompt":"solo"}"#);
     }
 
     #[test]
@@ -224,7 +321,7 @@ mod tests {
     fn un_comando_enorme_se_corta_sin_romper_caracteres() {
         let r = resumen_accion("Bash", Some(&json!({ "command": "ñ".repeat(5000) })));
         assert_eq!(r.chars().count(), 2000);
-        let r = resumen_accion("WebFetch", Some(&json!({ "url": "é".repeat(5000) })));
+        let r = resumen_accion("mcp__x__y", Some(&json!({ "url": "é".repeat(5000) })));
         assert_eq!(r.chars().count(), 2000);
     }
 

@@ -199,7 +199,7 @@ fn ultimo_texto_del_transcript(crudo: &str) -> String {
 
 /// Saca la sintaxis markdown sin tocar el contenido: los `_`, `#`, `>` y `*` dentro del texto quedan
 /// (identificadores, "C#", "a > b"). Solo se van marcadores de línea, de énfasis en el borde de una palabra y backticks.
-fn limpiar_markdown(texto: &str) -> String {
+pub(crate) fn limpiar_markdown(texto: &str) -> String {
     // Se muestran a lo sumo MAX_RESUMEN caracteres: no hace falta procesar un mensaje enorme entero.
     let texto: String = texto.chars().take(2000).collect();
     // [texto](url) -> texto
