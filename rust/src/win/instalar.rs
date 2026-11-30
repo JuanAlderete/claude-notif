@@ -51,7 +51,7 @@ fn pasos() -> Result<Vec<String>, String> {
         std::fs::copy(&ruta, &respaldo).map_err(|e| format!("respaldo: {e}"))?;
         let texto = serde_json::to_string_pretty(&nuevo).map_err(|e| e.to_string())? + "\n";
         std::fs::write(&ruta, texto).map_err(|e| format!("{}: {e}", ruta.display()))?;
-        hecho.push(format!("Hooks Stop y Notification agregados a {} (respaldo: {})", ruta.display(), respaldo.display()));
+        hecho.push(format!("Hooks Stop, Notification y PermissionRequest agregados a {} (respaldo: {})", ruta.display(), respaldo.display()));
     } else {
         hecho.push("Los hooks ya estaban en settings.json".to_string());
     }
