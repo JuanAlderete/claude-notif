@@ -6,7 +6,7 @@ use crate::uri::Destino;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Clase {
-    /// Permiso o pregunta: Claude está bloqueado hasta que contestes. No vence.
+    /// Permiso o pregunta: Claude está bloqueado hasta que contestes. Vence solo a `ESPERA_MAXIMA_MINUTOS`.
     Espera,
     /// Terminó: vence a los `cola_termino_minutos`.
     Termino,
@@ -27,6 +27,10 @@ pub struct Entrada {
 pub fn clave(sesion: &str, cwd: &str) -> String {
     if sesion.is_empty() { format!("cwd:{cwd}") } else { sesion.to_string() }
 }
+
+/// Techo de una espera (permiso o pregunta sin contestar): pasado este rato deja de ser vigente y no mantiene vivo al popup.
+pub const ESPERA_MAXIMA_MINUTOS: u64 = 120;
+pub const ESPERA_MAXIMA_MS: u64 = ESPERA_MAXIMA_MINUTOS * 60_000;
 
 pub struct Cola {
     entradas: Vec<Entrada>,
@@ -53,11 +57,14 @@ impl Cola {
         self.entradas.len() != antes
     }
 
-    /// Tira los "Terminó" vencidos. Devuelve cuántos.
+    /// Tira lo vencido: los "Terminó" a su vigencia y las esperas a su techo. Devuelve cuántos.
     pub fn purgar(&mut self, ahora_ms: u64) -> usize {
         let antes = self.entradas.len();
-        let vigencia = self.vigencia_termino_ms;
-        self.entradas.retain(|e| !(e.clase == Clase::Termino && ahora_ms.saturating_sub(e.desde_ms) >= vigencia));
+        let termino = self.vigencia_termino_ms;
+        self.entradas.retain(|e| {
+            let limite = if e.clase == Clase::Termino { termino } else { ESPERA_MAXIMA_MS };
+            ahora_ms.saturating_sub(e.desde_ms) < limite
+        });
         antes - self.entradas.len()
     }
 
@@ -81,6 +88,12 @@ impl Cola {
         mejor(Clase::Espera).or_else(|| mejor(Clase::Termino))
     }
 
+    /// ¿Puede cerrarse el popup? Sin tarjetas, sin tarjetas saliendo y con la cola vacía tras tirar lo vencido.
+    pub fn puede_cerrarse(&mut self, ahora_ms: u64, tarjetas: usize, saliendo: usize) -> bool {
+        self.purgar(ahora_ms);
+        tarjetas == 0 && saliendo == 0 && self.entradas.is_empty()
+    }
+
     pub fn vacia(&self) -> bool {
         self.entradas.is_empty()
     }
@@ -94,7 +107,7 @@ impl Cola {
 // - Cola vacía -> tomar da None, purgar 0, quitar false.
 // - Misma sesión dos veces -> una sola entrada, la nueva (con su hora). Sin sesión se usa la carpeta.
 // - Empate de hora -> orden de llegada. Reloj hacia atrás -> nada vence.
-// - Vencimiento: justo en el límite ya venció; la espera nunca. Vigencia 0 -> el "Terminó" no se encola de hecho.
+// - Vencimiento: justo en el límite ya venció; la espera vence recién a su techo (ESPERA_MAXIMA_MINUTOS), no antes. Vigencia 0 -> el "Terminó" no se encola de hecho.
 // - Destino muerto -> se tira y se prueba el siguiente, hasta un tope. Ninguno vivo -> None.
 // - Origen desconocido -> no entra (no hay a dónde llevarte).
 #[cfg(test)]
@@ -198,7 +211,7 @@ mod tests {
     }
 
     #[test]
-    fn el_termino_vence_justo_en_el_limite_y_la_espera_nunca() {
+    fn el_termino_vence_justo_en_el_limite_y_la_espera_en_su_techo() {
         let mut c = Cola::nueva(30 * MIN);
         c.agregar(entrada("t", Clase::Termino, 1_000));
         c.agregar(entrada("e", Clase::Espera, 1_000));
@@ -206,8 +219,58 @@ mod tests {
         assert_eq!(c.entradas().len(), 2);
         assert_eq!(c.purgar(1_000 + 30 * MIN), 1);
         assert_eq!(claves(&c), ["e"]);
-        assert_eq!(c.purgar(u64::MAX), 0);
+        assert_eq!(c.purgar(1_000 + ESPERA_MAXIMA_MS - 1), 0);
         assert_eq!(claves(&c), ["e"]);
+    }
+
+    #[test]
+    fn la_espera_vence_a_su_techo_y_no_antes() {
+        let mut c = Cola::nueva(30 * MIN);
+        c.agregar(entrada("e", Clase::Espera, 1_000));
+        assert_eq!(c.purgar(1_000 + ESPERA_MAXIMA_MS - 1), 0);
+        assert_eq!(claves(&c), ["e"]);
+        assert_eq!(c.purgar(1_000 + ESPERA_MAXIMA_MS), 1);
+        assert!(c.vacia());
+    }
+
+    #[test]
+    fn la_espera_vencida_no_se_entrega_con_tomar() {
+        let mut c = Cola::nueva(30 * MIN);
+        c.agregar(entrada("e", Clase::Espera, 0));
+        c.agregar(entrada("t", Clase::Termino, ESPERA_MAXIMA_MS));
+        assert_eq!(c.tomar(ESPERA_MAXIMA_MS, &todos, 8).map(|e| e.clave), Some("t".into()));
+    }
+
+    #[test]
+    fn el_termino_y_la_espera_vencen_cada_uno_a_lo_suyo() {
+        let mut c = Cola::nueva(10 * MIN);
+        c.agregar(entrada("t", Clase::Termino, 0));
+        c.agregar(entrada("e", Clase::Espera, 0));
+        assert_eq!(c.purgar(10 * MIN), 1);
+        assert_eq!(claves(&c), ["e"]);
+        assert_eq!(c.purgar(ESPERA_MAXIMA_MS), 1);
+    }
+
+    #[test]
+    fn puede_cerrarse_solo_sin_tarjetas_ni_salidas_ni_cola() {
+        let mut c = Cola::nueva(30 * MIN);
+        assert!(c.puede_cerrarse(0, 0, 0));
+        assert!(!c.puede_cerrarse(0, 1, 0));
+        assert!(!c.puede_cerrarse(0, 0, 1));
+        c.agregar(entrada("e", Clase::Espera, 0));
+        assert!(!c.puede_cerrarse(ESPERA_MAXIMA_MS - 1, 0, 0));
+        assert!(!c.vacia());
+    }
+
+    #[test]
+    fn una_espera_vencida_deja_cerrar_el_popup() {
+        let mut c = Cola::nueva(30 * MIN);
+        c.agregar(entrada("e", Clase::Espera, 0));
+        assert!(c.puede_cerrarse(ESPERA_MAXIMA_MS, 0, 0));
+        assert!(c.vacia());
+        // con una tarjeta viva no se cierra aunque la cola se haya vaciado
+        c.agregar(entrada("e2", Clase::Espera, 0));
+        assert!(!c.puede_cerrarse(ESPERA_MAXIMA_MS, 1, 0));
     }
 
     #[test]

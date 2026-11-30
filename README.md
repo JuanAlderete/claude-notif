@@ -22,8 +22,8 @@ está esperando, y con un clic te lleva a él, sea un chat de la extensión de V
 - **Atajo global** (`Ctrl+Alt+C` por defecto): lleva al próximo chat que te espera, aunque la tarjeta ya se haya ido.
   El orden es primero los chats que esperan una respuesta (permiso o pregunta), el más viejo antes, y después los
   "Terminó" que todavía no viste. Cada pulsación enfoca uno y lo saca de la cola; también sale cuando vas a ese chat
-  por tu cuenta, o cuando contestás su permiso desde la tarjeta. Los "Terminó" vencen a los 30 minutos. Una cola
-  con chats mantiene vivo el popup (si no, se cierra al minuto). Se cambia en `%APPDATA%\claude-notif\ajustes.json`:
+  por tu cuenta, o cuando contestás su permiso desde la tarjeta. Los "Terminó" vencen a los 30 minutos y las
+  esperas a las 2 horas. Una cola con chats mantiene vivo el popup hasta entonces (si no, se cierra al minuto). Se cambia en `%APPDATA%\claude-notif\ajustes.json`:
   `"atajo": "Ctrl+Shift+N"` (modificadores `Ctrl`, `Alt`, `Shift` y `Win`; tecla de la A a la Z, del 0 al 9 o de la
   F1 a la F24; hace falta al menos un modificador) y `"cola_termino_minutos": 30`. Si el atajo no se entiende se
   usa el de fábrica, y si otra aplicación ya lo tiene el motivo queda en `%TEMP%\claude-notif\errores.log`; en los

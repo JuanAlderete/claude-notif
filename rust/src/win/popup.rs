@@ -392,12 +392,8 @@ impl Popup {
     /// Cierre por inactividad, sin perder avisos: con el candado tomado, si ya hay un aviso en la cola se queda;
     /// si no, marca CERRANDO (el pipe deja de confirmar) y recién entonces destruye la ventana.
     fn cerrar_si_inactivo(&mut self) {
-        if !self.tarjetas.is_empty() || !self.saliendo.is_empty() {
-            return;
-        }
-        self.cola.purgar(ahora_ms());
-        if !self.cola.vacia() {
-            return; // todavía hay chats esperando: el atajo tiene que seguir andando
+        if !self.cola.puede_cerrarse(ahora_ms(), self.tarjetas.len(), self.saliendo.len()) {
+            return; // tarjetas a la vista o chats esperando: el atajo tiene que seguir andando
         }
         let Ok(mut cerrando) = CERRANDO.lock() else { return };
         let mut msg = MSG::default();
