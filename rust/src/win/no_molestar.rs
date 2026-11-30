@@ -1,7 +1,7 @@
 //! Lecturas del sistema para decidir si se muestra la tarjeta. Todo es "mejor esfuerzo": ante cualquier falla, None.
 
 use crate::no_molestar::{EstadoUsuario, PerfilNoMolestar, estado_desde_codigo, perfil_desde_valor};
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::UI::Shell::SHQueryUserNotificationState;
 use windows::core::{s, w};
 
@@ -25,7 +25,8 @@ type NtQueryWnfStateData = unsafe extern "system" fn(
 
 /// Perfil de "No molestar" leído del estado WNF no documentado. None si la API no existe o falla.
 pub fn perfil_no_molestar() -> Option<PerfilNoMolestar> {
-    let ntdll = unsafe { LoadLibraryW(w!("ntdll.dll")) }.ok()?;
+    // ntdll siempre está cargada: se toma su handle sin sumar referencias.
+    let ntdll = unsafe { GetModuleHandleW(w!("ntdll.dll")) }.ok()?;
     let consulta = unsafe { GetProcAddress(ntdll, s!("NtQueryWnfStateData")) }?;
     // SAFETY: la firma coincide con la de ntdll; si el export cambiara, el resultado se descarta por el estado devuelto.
     let consulta: NtQueryWnfStateData = unsafe { core::mem::transmute(consulta) };
