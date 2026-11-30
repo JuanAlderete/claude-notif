@@ -1,5 +1,6 @@
 //! Pedidos de permiso desde la tarjeta: la decisión, el pedido que viaja con el aviso y el texto de la acción.
 
+use crate::aviso::Aviso;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::time::Duration;
@@ -28,6 +29,30 @@ pub struct Pedido {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Espera {
     pub esperar: u64,
+}
+
+/// Lo que el popup puede recibir por el pipe.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Mensaje {
+    Aviso(Box<Aviso>),
+    Espera(u64),
+}
+
+/// Margen del popup sobre la espera del hook: el hook se rinde primero y el popup limpia después.
+const MARGEN_PLAZO_MS: u64 = 2_000;
+
+impl Pedido {
+    /// Cuánto lo conserva el popup antes de darlo por vencido.
+    pub fn plazo_ms(&self) -> u64 {
+        self.espera_segundos.saturating_mul(1000).saturating_add(MARGEN_PLAZO_MS)
+    }
+}
+
+pub fn leer_mensaje(datos: &[u8]) -> Option<Mensaje> {
+    if let Ok(aviso) = serde_json::from_slice::<Aviso>(datos) {
+        return Some(Mensaje::Aviso(Box::new(aviso)));
+    }
+    serde_json::from_slice::<Espera>(datos).ok().map(|e| Mensaje::Espera(e.esperar))
 }
 
 impl Decision {
@@ -226,5 +251,40 @@ mod tests {
         assert_eq!(m, r#"{"esperar":12}"#);
         assert_eq!(serde_json::from_str::<Espera>(&m).unwrap(), Espera { esperar: 12 });
         assert!(serde_json::from_str::<Espera>(r#"{"esperar":"x"}"#).is_err());
+    }
+
+    #[test]
+    fn el_plazo_del_popup_es_la_espera_mas_un_margen() {
+        let p = |s| Pedido { id: 1, botones: true, espera_segundos: s };
+        assert_eq!(p(300).plazo_ms(), 302_000);
+        assert_eq!(p(0).plazo_ms(), 2_000);
+        assert_eq!(p(u64::MAX).plazo_ms(), u64::MAX);
+    }
+
+    #[test]
+    fn lee_un_aviso_o_un_enganche_y_nada_mas() {
+        let aviso = Aviso {
+            estado: crate::aviso::Estado::Permiso,
+            proyecto: "ordenes".into(),
+            iniciales: "OR".into(),
+            hora: "11:42".into(),
+            resumen: "ls".into(),
+            sesion: "s1".into(),
+            cwd: "C:/r/ordenes".into(),
+            carpeta: "C:/r/ordenes".into(),
+            worktree: String::new(),
+            abrir_chat: false,
+            origen: crate::origen::Origen::Ninguno,
+            duracion_segundos: None,
+            resultado: None,
+            archivos: None,
+            pedido: Some(Pedido { id: 5, botones: true, espera_segundos: 300 }),
+        };
+        let json = serde_json::to_vec(&aviso).unwrap();
+        assert_eq!(leer_mensaje(&json), Some(Mensaje::Aviso(Box::new(aviso))));
+        assert_eq!(leer_mensaje(br#"{"esperar":42}"#), Some(Mensaje::Espera(42)));
+        for roto in [&b""[..], b"{", b"[]", b"null", b"{\"esperar\":-1}", b"{\"estado\":\"termino\"}", &[0xff, 0xfe][..]] {
+            assert_eq!(leer_mensaje(roto), None, "{roto:?}");
+        }
     }
 }

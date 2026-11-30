@@ -166,6 +166,9 @@ impl Pendientes {
 
 }
 
+/// El registro del proceso del popup.
+pub static PENDIENTES: Pendientes = Pendientes::nuevo();
+
 // Modos de falla:
 // - Doble resolución: solo la primera cuenta; un id desconocido no resuelve nada.
 // - Cierre del popup: resolver_todo deja todo resuelto y no pisa lo ya decidido.

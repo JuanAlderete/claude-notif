@@ -1,6 +1,7 @@
 //! Named pipe hook -> popup. El popup duerme bloqueado en ConnectNamedPipe: cero CPU mientras no llega nada.
 //! El aviso cuenta como entregado solo cuando el popup confirma (1 byte): si se está cerrando, no confirma.
 
+use crate::pendientes::{Esperado, PENDIENTES};
 use crate::permiso::{self, Decision};
 use std::sync::Arc;
 use std::time::Duration;
@@ -105,11 +106,23 @@ fn leer_mensaje(h: HANDLE) -> Vec<u8> {
     }
 }
 
+/// Qué hizo el popup con un mensaje.
+pub enum Recepcion {
+    Rechazada,
+    /// Aceptado: se confirma al hook y se cierra la conexión.
+    Aceptada,
+    /// Aceptado: se confirma y la conexión queda abierta hasta que ese pedido tenga decisión.
+    AceptadaYEsperar(u64),
+}
+
 /// Atiende el pipe. Cada conexión se lee en su propio hilo (un cliente lento no traba a los demás) y la próxima
 /// instancia se crea antes de atender la actual (un hook que llega justo no encuentra el pipe cerrado).
-/// `al_recibir` devuelve si aceptó el mensaje; solo entonces se confirma al hook.
-pub fn escuchar(al_recibir: impl Fn(Vec<u8>) -> bool + Send + Sync + 'static) {
+/// `al_recibir` decide qué hacer con el mensaje; solo si lo acepta se confirma al hook. Si pidió esperar un pedido, el
+/// hilo de esa conexión duerme hasta que la tarjeta lo resuelva y escribe un byte con la decisión. Si el pedido vence,
+/// contesta sin decisión y llama a `al_vencer` (para que la interfaz saque la tarjeta, que ya no puede responder).
+pub fn escuchar(al_recibir: impl Fn(Vec<u8>) -> Recepcion + Send + Sync + 'static, al_vencer: impl Fn(u64) + Send + Sync + 'static) {
     let al_recibir = Arc::new(al_recibir);
+    let al_vencer = Arc::new(al_vencer);
     std::thread::spawn(move || {
         let mut h = crear_instancia();
         loop {
@@ -122,13 +135,26 @@ pub fn escuchar(al_recibir: impl Fn(Vec<u8>) -> bool + Send + Sync + 'static) {
             let actual = h.0 as isize;
             h = crear_instancia();
             let al_recibir = Arc::clone(&al_recibir);
+            let al_vencer = Arc::clone(&al_vencer);
             std::thread::spawn(move || unsafe {
                 let h = HANDLE(actual as _);
                 if conectado {
                     let mensaje = leer_mensaje(h);
-                    if !mensaje.is_empty() && al_recibir(mensaje) {
+                    let recepcion = if mensaje.is_empty() { Recepcion::Rechazada } else { al_recibir(mensaje) };
+                    if !matches!(recepcion, Recepcion::Rechazada) {
                         let mut n = 0u32;
                         let _ = WriteFile(h, Some(&[CONFIRMADO]), Some(&mut n), None);
+                        if let Recepcion::AceptadaYEsperar(id) = recepcion {
+                            let decision = match PENDIENTES.esperar(id) {
+                                Esperado::Decision(d) => d,
+                                Esperado::Vencido => {
+                                    al_vencer(id);
+                                    Decision::SinDecision
+                                }
+                                Esperado::Desconocido => Decision::SinDecision,
+                            };
+                            let _ = WriteFile(h, Some(&[decision.a_byte()]), Some(&mut n), None);
+                        }
                         let _ = FlushFileBuffers(h); // que el hook lea la confirmación antes de desconectar
                     }
                 }
