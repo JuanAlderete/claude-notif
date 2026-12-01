@@ -49,7 +49,7 @@ pub fn construir(entrada: &Value, ctx: &Contexto) -> Option<Construido> {
         return None;
     }
     let duracion = numero("duracion_segundos");
-    let resumen_o_titulo = if texto("resumen").is_empty() { texto("titulo") } else { texto("resumen") };
+    let resumen_o_titulo = (if texto("resumen").is_empty() { texto("titulo") } else { texto("resumen") }).to_string();
     let (mut resultado, mut archivos, mut pedido, mut suprimido, mut herramienta) = (None, None, None, false, "");
     let (estado, duracion_mostrada, cuerpo) = match entrada.get("evento")?.as_str()? {
         "terminado" => {
@@ -72,16 +72,13 @@ pub fn construir(entrada: &Value, ctx: &Contexto) -> Option<Construido> {
             let accion = permiso::accion_de_texto(herramienta, texto("accion"));
             let completa = !SIN_PROMPT_VISIBLE.contains(&herramienta) && permiso::texto_completo(texto("accion")) && accion.chars().count() <= aviso::MAX_RESUMEN;
             pedido = Some(permiso::pedido_para(herramienta, ctx.id_pedido, ctx.permiso_espera_segundos, completa));
-            (Estado::Permiso, None, "")
+            (Estado::Permiso, None, accion)
         }
-        "pregunta" => (Estado::Pregunta, None, texto("pregunta")),
+        "pregunta" => (Estado::Pregunta, None, texto("pregunta").to_string()),
         _ => return None,
     };
     // La acción de un permiso es un comando o una ruta: no es markdown, no se limpia.
-    let resumen = match &pedido {
-        Some(_) => aviso::recortar(&permiso::accion_de_texto(herramienta, texto("accion"))),
-        None => aviso::recortar(&aviso::limpiar_markdown(cuerpo)),
-    };
+    let resumen = if pedido.is_some() { aviso::recortar(&cuerpo) } else { aviso::recortar(&aviso::limpiar_markdown(&cuerpo)) };
     let (proyecto, carpeta, worktree) = aviso::ubicar(cwd);
     let aviso = Aviso {
         estado,
