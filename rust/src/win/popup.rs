@@ -16,7 +16,7 @@ use crate::permiso::{Decision, Mensaje, Pedido, leer_mensaje, notificacion_redun
 use crate::{foco, pila, uri};
 use std::cell::{Cell, RefCell};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::DirectComposition::{IDCompositionVisual2, IDCompositionVisual3};
 use windows::Win32::Graphics::Gdi::{CreateRectRgn, SetWindowRgn};
@@ -114,6 +114,25 @@ struct Popup {
     celular_activo: bool,
 }
 
+/// Avisos al celular que todavía están viajando: con alguno en vuelo el popup no se cierra (moriría a mitad del envío).
+static ENVIOS_AL_CELULAR: AtomicUsize = AtomicUsize::new(0);
+
+/// Un envío en vuelo: cuenta mientras viva, aunque el hilo termine mal o ni llegue a arrancar.
+struct EnvioEnVuelo;
+
+impl EnvioEnVuelo {
+    fn nuevo() -> Self {
+        ENVIOS_AL_CELULAR.fetch_add(1, Ordering::SeqCst);
+        EnvioEnVuelo
+    }
+}
+
+impl Drop for EnvioEnVuelo {
+    fn drop(&mut self) {
+        ENVIOS_AL_CELULAR.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Contesta un pedido de permiso. Solo cuenta la primera respuesta: lo que llegue después no cambia nada.
 fn resolver(pedido: Option<Pedido>, decision: Decision) {
     if let Some(p) = pedido {
@@ -185,7 +204,14 @@ impl Popup {
             return;
         }
         if chat_al_frente(&aviso) {
-            self.cola.quitar(&clave_de(&aviso)); // ya lo estás viendo: no queda nada por ver
+            // Sin tarjeta: ya lo tenés delante. Pero una espera queda anotada: si te alejás sin tocar nada, el chat sigue
+            // bloqueado y el celular tiene que enterarse (la cola la saca en cuanto vuelvas a tocar algo).
+            if aviso.estado == Estado::Termino {
+                self.cola.quitar(&clave_de(&aviso)); // ya lo estás viendo: no queda nada por ver
+            } else {
+                self.cola.agregar(entrada_de(&aviso, ahora_ms()));
+                self.programar_celular();
+            }
             resolver(aviso.pedido, Decision::SinDecision); // sale el diálogo normal
             return;
         }
@@ -407,10 +433,10 @@ impl Popup {
     /// Cierre por inactividad, sin perder avisos: con el candado tomado, si ya hay un aviso en la cola se queda;
     /// si no, marca CERRANDO (el pipe deja de confirmar) y recién entonces destruye la ventana.
     fn cerrar_si_inactivo(&mut self) {
-        self.quitar_vistos(); // cubre un evento de foco que se haya perdido
+        self.quitar_vistos(false); // cubre un evento de foco que se haya perdido
         self.sincronizar_foco();
-        if !self.cola.puede_cerrarse(ahora_ms(), self.tarjetas.len(), self.saliendo.len()) {
-            return; // tarjetas a la vista o chats esperando: el atajo tiene que seguir andando
+        if !self.cola.puede_cerrarse(ahora_ms(), self.tarjetas.len(), self.saliendo.len(), ENVIOS_AL_CELULAR.load(Ordering::SeqCst)) {
+            return; // tarjetas a la vista, chats esperando o un aviso al celular en camino: no se cierra
         }
         let Ok(mut cerrando) = CERRANDO.lock() else { return };
         let mut msg = MSG::default();
@@ -529,9 +555,9 @@ impl Popup {
         self.sincronizar_foco();
     }
 
-    /// Arranca el reloj del aviso al celular si hace falta: solo existe mientras haya esperas y un destino.
+    /// Arranca el reloj del aviso al celular si hace falta: solo existe mientras haya un destino y una espera sin empujar.
     fn programar_celular(&mut self) {
-        if self.celular.is_some() && !self.celular_activo && self.cola.hay_esperas() {
+        if self.celular.is_some() && !self.celular_activo && self.cola.hay_esperas_sin_empujar() {
             self.celular_activo = true;
             self.timer(T_CELULAR, CELULAR_MS);
         }
@@ -539,26 +565,31 @@ impl Popup {
 
     /// Cada tic: las esperas que siguen sin atender y con vos ausente mandan su aviso (una vez), fuera de este hilo.
     fn revisar_celular(&mut self) {
-        self.quitar_vistos();
+        self.quitar_vistos(false);
         self.cola.purgar(ahora_ms());
-        let Some(destino) = self.celular.clone().filter(|_| self.cola.hay_esperas()) else {
+        if let Some(destino) = self.celular.clone().filter(|_| self.cola.hay_esperas_sin_empujar()) {
+            let (ahora, presencia, prefs) = (ahora_ms(), super::presencia::leer(), &self.prefs);
+            let listas = self.cola.esperas_a_empujar(&|e| e.espera.as_ref().is_some_and(|x| celular::debe_empujar(e.desde_ms, x, ahora, presencia, prefs)));
+            for e in listas {
+                if let Some(espera) = &e.espera {
+                    let (destino, mensaje, en_vuelo) = (destino.clone(), celular::mensaje(&e.proyecto, espera), EnvioEnVuelo::nuevo());
+                    std::thread::spawn(move || {
+                        let _en_vuelo = en_vuelo; // al terminar (o si el hilo ni arrancó) deja de contar
+                        enviar_celular(&destino, &mensaje);
+                    });
+                }
+            }
+        }
+        // Sin nada más que empujar el reloj sobra; vuelve cuando entre una espera nueva.
+        if self.celular.is_none() || !self.cola.hay_esperas_sin_empujar() {
             self.celular_activo = false;
             self.sin_timer(T_CELULAR);
-            return;
-        };
-        let (ahora, presencia, prefs) = (ahora_ms(), super::presencia::leer(), &self.prefs);
-        let listas = self.cola.esperas_a_empujar(&|e| e.espera.as_ref().is_some_and(|x| celular::debe_empujar(e.desde_ms, x, ahora, presencia, prefs)));
-        for e in listas {
-            if let Some(espera) = &e.espera {
-                let (destino, mensaje) = (destino.clone(), celular::mensaje(&e.proyecto, espera));
-                std::thread::spawn(move || enviar_celular(&destino, &mensaje));
-            }
         }
     }
 
     /// El atajo: lleva al próximo chat de la cola. Si su ventana ya no existe se descarta y se prueba el siguiente.
     fn ir_al_siguiente(&mut self) {
-        self.quitar_vistos(); // los que ya tenés al frente no cuentan: el atajo no te lleva a donde ya estás
+        self.quitar_vistos(true); // los que ya tenés al frente no cuentan: el atajo no te lleva a donde ya estás
         let Some(e) = self.cola.tomar(ahora_ms(), &super::abrir::destino_vivo, INTENTOS_ATAJO) else {
             self.sincronizar_foco();
             return;
@@ -571,13 +602,19 @@ impl Popup {
         self.sincronizar_foco();
     }
 
-    /// Los chats de la cola que ya tenés al frente dejan de esperar, tengan tarjeta o no.
-    fn quitar_vistos(&mut self) {
-        self.cola.quitar_vistos(&|e| chat_al_frente_de(&e.destino.origen, &e.proyecto, &e.worktree));
+    /// Los chats de la cola que ya atendiste dejan de esperar, tengan tarjeta o no: los que tenés al frente y donde tocaste
+    /// algo desde que empezó la espera (un chat que quedó al frente mientras te ibas sigue esperando). Con `explicito`
+    /// (el atajo, una acción tuya) basta con que estén al frente.
+    fn quitar_vistos(&mut self, explicito: bool) {
+        let (ahora, inactivo) = (ahora_ms(), super::presencia::inactivo_ms());
+        self.cola.quitar_vistos(&|e| {
+            let al_frente = chat_al_frente_de(&e.destino.origen, &e.proyecto, &e.worktree);
+            if explicito { al_frente } else { cola::atendida(al_frente, inactivo, e.desde_ms, ahora) }
+        });
     }
 
     fn revisar_foco(&mut self) {
-        self.quitar_vistos();
+        self.quitar_vistos(false);
         let ids: Vec<u32> = self.tarjetas.iter().filter(|t| chat_al_frente(&t.aviso)).map(|t| t.id).collect();
         for id in ids {
             self.iniciar_salida(id, true);

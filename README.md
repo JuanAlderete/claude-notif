@@ -22,7 +22,7 @@ está esperando, y con un clic te lleva a él, sea un chat de la extensión de V
 - **Atajo global** (`Ctrl+Alt+C` por defecto): lleva al próximo chat que te espera, aunque la tarjeta ya se haya ido.
   El orden es primero los chats que esperan una respuesta (permiso o pregunta), el más viejo antes, y después los
   "Terminó" que todavía no viste. Cada pulsación enfoca uno y lo saca de la cola; también sale cuando vas a ese chat
-  por tu cuenta, o cuando contestás su permiso desde la tarjeta. Los "Terminó" vencen a los 30 minutos y las
+  por tu cuenta y tocás algo ahí, o cuando contestás su permiso desde la tarjeta. Los "Terminó" vencen a los 30 minutos y las
   esperas a las 2 horas. Una cola con chats mantiene vivo el popup hasta entonces (si no, se cierra al minuto). Se cambia en `%APPDATA%\claude-notif\ajustes.json`:
   `"atajo": "Ctrl+Shift+N"` (modificadores `Ctrl`, `Alt`, `Shift` y `Win`; tecla de la A a la Z, del 0 al 9 o de la
   F1 a la F24; hace falta al menos un modificador) y `"cola_termino_minutos": 30`. Si el atajo no se entiende se
@@ -31,8 +31,10 @@ está esperando, y con un clic te lleva a él, sea un chat de la extensión de V
 - **Aviso al celular** (opcional, con [ntfy](https://ntfy.sh)): si un permiso o una pregunta lleva 5 minutos sin
   atenderse y vos estás ausente (5 minutos sin tocar teclado ni mouse, o la pantalla bloqueada), el popup manda un
   aviso a tu teléfono: "<proyecto> · Te toca" y "Necesita permiso para Bash" o "Te hizo una pregunta". Es uno solo por
-  espera: si contestás, vas a ese chat o volvés a la PC antes, no se manda nada (y un aviso nuevo del mismo chat
-  empieza otra espera). "Terminó" nunca se manda. Para activarlo, instalá la app de ntfy en el celular, suscribite a
+  espera, aunque lleguen avisos repetidos del mismo chat (un permiso y su notificación, o un recordatorio). Si
+  contestás, o tocás algo estando en ese chat, o volvés a la PC antes, no se manda nada; un chat que quedó al frente
+  mientras te ibas sigue esperando, así que también avisa (y una espera nueva, después de atender la anterior,
+  cuenta aparte). Avisa aunque la ventana del chat no se pueda enfocar con el atajo. "Terminó" nunca se manda. Para activarlo, instalá la app de ntfy en el celular, suscribite a
   un tópico y poné su nombre en `%USERPROFILE%\.claude\ntfy-topico.txt` (una línea) o en `ajustes.json`:
   `"ntfy_topico": "mi-tópico-largo"` (de 1 a 64 caracteres: letras, números, `-` y `_`). Sin tópico queda apagado, en
   silencio; si el tópico o el servidor no sirven, el motivo queda en `errores.log` (sin repetir el tópico). También se

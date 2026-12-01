@@ -41,6 +41,12 @@ pub fn debe_enganchar_foco(ventana_visible: bool, cola_vacia: bool) -> bool {
     ventana_visible || !cola_vacia
 }
 
+/// ¿Ya atendiste esa espera? Solo si el chat está al frente Y hubo input tuyo después de que empezó la espera:
+/// un chat que quedó al frente mientras te ibas no cuenta como visto. Sin poder medir el input se confía en el frente.
+pub fn atendida(en_frente: bool, inactivo_ms: Option<u64>, desde_ms: u64, ahora_ms: u64) -> bool {
+    en_frente && inactivo_ms.is_none_or(|inactivo| inactivo < ahora_ms.saturating_sub(desde_ms))
+}
+
 pub struct Cola {
     entradas: Vec<Entrada>,
     vigencia_termino_ms: u64,
@@ -51,11 +57,23 @@ impl Cola {
         Cola { entradas: vec![], vigencia_termino_ms }
     }
 
-    /// Anota el chat. Un aviso nuevo de la misma sesión reemplaza al anterior (y vuelve a empezar su espera).
-    /// Un chat que no se puede enfocar (origen desconocido) no entra, pero igual saca al viejo: ya no es vigente.
-    pub fn agregar(&mut self, entrada: Entrada) {
+    /// Anota el chat. Un aviso nuevo de la misma sesión reemplaza al anterior, salvo una espera sobre otra espera: es la
+    /// misma espera (un permiso y su notificación, o un recordatorio), así que conserva su hora y si ya se empujó.
+    /// Un "Terminó" de un chat que no se puede enfocar (origen desconocido) no entra, pero igual saca al viejo: no hay
+    /// a dónde llevarte. Una espera sin origen sí entra: no se puede enfocar, pero sí avisar al celular.
+    pub fn agregar(&mut self, mut entrada: Entrada) {
+        let anterior = self.entradas.iter().position(|e| e.clave == entrada.clave);
+        if let Some(i) = anterior.filter(|&i| entrada.clase == Clase::Espera && self.entradas[i].clase == Clase::Espera) {
+            entrada.desde_ms = self.entradas[i].desde_ms;
+            let ya_empujada = self.entradas[i].espera.as_ref().is_some_and(|x| x.empujada);
+            if let Some(x) = entrada.espera.as_mut() {
+                x.empujada |= ya_empujada;
+            }
+            self.entradas[i] = entrada;
+            return;
+        }
         self.quitar(&entrada.clave);
-        if entrada.destino.origen != Origen::Ninguno {
+        if entrada.clase == Clase::Espera || entrada.destino.origen != Origen::Ninguno {
             self.entradas.push(entrada);
         }
     }
@@ -92,8 +110,12 @@ impl Cola {
     }
 
     /// Posición del próximo: la espera más vieja y, si no hay, el "Terminó" más viejo (empate: el que llegó antes).
+    /// Los que no se pueden enfocar (origen desconocido) se saltean: quedan para el aviso al celular o para vencer.
     fn proxima(&self) -> Option<usize> {
-        let mejor = |clase: Clase| self.entradas.iter().enumerate().filter(|(_, e)| e.clase == clase).min_by_key(|(_, e)| e.desde_ms).map(|(i, _)| i);
+        let mejor = |clase: Clase| {
+            let enfocables = self.entradas.iter().enumerate().filter(|(_, e)| e.clase == clase && e.destino.origen != Origen::Ninguno);
+            enfocables.min_by_key(|(_, e)| e.desde_ms).map(|(i, _)| i)
+        };
         mejor(Clase::Espera).or_else(|| mejor(Clase::Termino))
     }
 
@@ -112,9 +134,9 @@ impl Cola {
         elegidas
     }
 
-    /// ¿Queda alguna espera (permiso o pregunta) en la cola?
-    pub fn hay_esperas(&self) -> bool {
-        self.entradas.iter().any(|e| e.clase == Clase::Espera)
+    /// ¿Queda alguna espera (permiso o pregunta) que todavía no se empujó al celular? Si no, el reloj del aviso no hace falta.
+    pub fn hay_esperas_sin_empujar(&self) -> bool {
+        self.entradas.iter().any(|e| e.clase == Clase::Espera && e.espera.as_ref().is_some_and(|x| !x.empujada))
     }
 
     /// Saca los chats que `visto` dice que ya tenés al frente. Devuelve cuántos.
@@ -124,10 +146,11 @@ impl Cola {
         antes - self.entradas.len()
     }
 
-    /// ¿Puede cerrarse el popup? Sin tarjetas, sin tarjetas saliendo y con la cola vacía tras tirar lo vencido.
-    pub fn puede_cerrarse(&mut self, ahora_ms: u64, tarjetas: usize, saliendo: usize) -> bool {
+    /// ¿Puede cerrarse el popup? Sin tarjetas, sin tarjetas saliendo, sin envíos al celular en vuelo y con la cola vacía
+    /// tras tirar lo vencido.
+    pub fn puede_cerrarse(&mut self, ahora_ms: u64, tarjetas: usize, saliendo: usize, envios: usize) -> bool {
         self.purgar(ahora_ms);
-        tarjetas == 0 && saliendo == 0 && self.entradas.is_empty()
+        tarjetas == 0 && saliendo == 0 && envios == 0 && self.entradas.is_empty()
     }
 
     pub fn vacia(&self) -> bool {
@@ -148,7 +171,13 @@ impl Cola {
 // - Destino muerto -> se tira y se prueba el siguiente, hasta un tope. Ninguno vivo -> None.
 // - Chat ya al frente -> quitar_vistos lo saca (antes de elegir el próximo, al cambiar el foco y en cada tic de inactividad).
 // - Hook de foco: activo con tarjeta a la vista o cola con chats; se suelta solo con ambas vacías.
-// - Origen desconocido -> no entra (no hay a dónde llevarte).
+// - Origen desconocido -> un "Terminó" no entra (no hay a dónde llevarte); una espera sí (se puede avisar al celular), el atajo la saltea
+//   sin gastar intentos y vence a su techo como cualquier espera.
+// - Espera sobre espera de la misma sesión -> es la misma espera: conserva su hora y su "ya se empujó"; el resto se actualiza.
+//   Un "Terminó" la reemplaza, y una espera que ya se atendió (se quitó) vuelve a empezar de cero.
+// - Atendida = chat al frente Y input tuyo posterior al inicio de la espera (frente sin input: te fuiste). Input justo en el
+//   inicio no cuenta; sin poder medir el input se confía en el frente.
+// - Reloj del celular: solo mientras quede una espera sin empujar. Popup: no se cierra con un envío al celular en vuelo.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -227,8 +256,8 @@ mod tests {
         assert_eq!(claves(&c), ["b", "a"]);
         let a = c.entradas().iter().find(|e| e.clave == "a").unwrap();
         assert_eq!((a.clase, a.desde_ms), (Clase::Espera, 300));
-        // con la misma clase también: espera desde el aviso nuevo, no desde el viejo
-        c.agregar(entrada("b", Clase::Espera, 400));
+        // un Termino nuevo sobre una espera sí empieza de cero
+        c.agregar(entrada("b", Clase::Termino, 400));
         assert_eq!(sacar_todo(&mut c, 500), ["a", "b"]);
     }
 
@@ -295,11 +324,11 @@ mod tests {
     #[test]
     fn puede_cerrarse_solo_sin_tarjetas_ni_salidas_ni_cola() {
         let mut c = Cola::nueva(30 * MIN);
-        assert!(c.puede_cerrarse(0, 0, 0));
-        assert!(!c.puede_cerrarse(0, 1, 0));
-        assert!(!c.puede_cerrarse(0, 0, 1));
+        assert!(c.puede_cerrarse(0, 0, 0, 0));
+        assert!(!c.puede_cerrarse(0, 1, 0, 0));
+        assert!(!c.puede_cerrarse(0, 0, 1, 0));
         c.agregar(entrada("e", Clase::Espera, 0));
-        assert!(!c.puede_cerrarse(ESPERA_MAXIMA_MS - 1, 0, 0));
+        assert!(!c.puede_cerrarse(ESPERA_MAXIMA_MS - 1, 0, 0, 0));
         assert!(!c.vacia());
     }
 
@@ -307,11 +336,11 @@ mod tests {
     fn una_espera_vencida_deja_cerrar_el_popup() {
         let mut c = Cola::nueva(30 * MIN);
         c.agregar(entrada("e", Clase::Espera, 0));
-        assert!(c.puede_cerrarse(ESPERA_MAXIMA_MS, 0, 0));
+        assert!(c.puede_cerrarse(ESPERA_MAXIMA_MS, 0, 0, 0));
         assert!(c.vacia());
         // con una tarjeta viva no se cierra aunque la cola se haya vaciado
         c.agregar(entrada("e2", Clase::Espera, 0));
-        assert!(!c.puede_cerrarse(ESPERA_MAXIMA_MS, 1, 0));
+        assert!(!c.puede_cerrarse(ESPERA_MAXIMA_MS, 1, 0, 0));
     }
 
     #[test]
@@ -399,16 +428,59 @@ mod tests {
     }
 
     #[test]
-    fn un_chat_sin_origen_no_entra_pero_saca_al_viejo() {
+    fn un_termino_sin_origen_no_entra_pero_saca_al_viejo() {
         let mut c = Cola::nueva(30 * MIN);
         c.agregar(entrada("a", Clase::Espera, 1));
-        let mut nuevo = entrada("a", Clase::Termino, 2);
-        nuevo.destino.origen = Origen::Ninguno;
-        c.agregar(nuevo);
+        c.agregar(sin_origen("a", Clase::Termino, 2));
         assert!(c.vacia());
-        let mut solo = entrada("z", Clase::Espera, 3);
-        solo.destino.origen = Origen::Ninguno;
-        c.agregar(solo);
+        c.agregar(sin_origen("z", Clase::Termino, 3));
+        assert!(c.vacia());
+    }
+
+    fn sin_origen(sesion: &str, clase: Clase, desde_ms: u64) -> Entrada {
+        let mut e = entrada(sesion, clase, desde_ms);
+        e.destino.origen = Origen::Ninguno;
+        e
+    }
+
+    fn enfocable(d: &Destino) -> bool {
+        d.origen != Origen::Ninguno
+    }
+
+    #[test]
+    fn una_espera_sin_origen_entra_para_poder_avisarte_al_celular() {
+        let mut c = Cola::nueva(30 * MIN);
+        c.agregar(sin_origen("z", Clase::Espera, 3));
+        assert_eq!(claves(&c), ["z"]);
+        assert_eq!(c.esperas_a_empujar(&todas).len(), 1);
+    }
+
+    #[test]
+    fn el_atajo_se_salta_las_esperas_sin_origen_sin_gastar_intentos_ni_tirarlas() {
+        let mut c = Cola::nueva(30 * MIN);
+        c.agregar(sin_origen("n1", Clase::Espera, 1));
+        c.agregar(sin_origen("n2", Clase::Espera, 2));
+        c.agregar(entrada("vivo", Clase::Termino, 3));
+        // aunque sean más viejas y haya un solo intento, entrega el vivo
+        assert_eq!(c.tomar(10, &enfocable, 1).map(|e| e.clave), Some("vivo".into()));
+        assert_eq!(claves(&c), ["n1", "n2"]);
+        assert_eq!(c.tomar(10, &todos, 8), None); // solo quedan las que no se pueden enfocar
+        assert_eq!(claves(&c), ["n1", "n2"]);
+    }
+
+    #[test]
+    fn una_espera_sin_origen_vence_a_su_techo_como_cualquier_espera() {
+        let mut c = Cola::nueva(30 * MIN);
+        c.agregar(sin_origen("n", Clase::Espera, 0));
+        assert_eq!(c.purgar(ESPERA_MAXIMA_MS - 1), 0);
+        assert_eq!(c.purgar(ESPERA_MAXIMA_MS), 1);
+    }
+
+    #[test]
+    fn un_termino_sin_origen_termina_la_espera_de_su_sesion_y_no_entra() {
+        let mut c = Cola::nueva(30 * MIN);
+        c.agregar(sin_origen("n", Clase::Espera, 0));
+        c.agregar(sin_origen("n", Clase::Termino, 1));
         assert!(c.vacia());
     }
 
@@ -451,9 +523,9 @@ mod tests {
         let mut c = Cola::nueva(30 * MIN);
         c.agregar(entrada("t", Clase::Termino, 0));
         assert!(c.esperas_a_empujar(&todas).is_empty());
-        assert!(!c.hay_esperas());
+        assert!(!c.hay_esperas_sin_empujar());
         c.agregar(entrada("e", Clase::Espera, 0));
-        assert!(c.hay_esperas());
+        assert!(c.hay_esperas_sin_empujar());
     }
 
     #[test]
@@ -462,26 +534,148 @@ mod tests {
         c.agregar(entrada("a", Clase::Espera, 0));
         c.quitar("a");
         assert!(c.esperas_a_empujar(&todas).is_empty());
-        assert!(!c.hay_esperas());
+        assert!(!c.hay_esperas_sin_empujar());
         c.agregar(entrada("b", Clase::Espera, 0));
         c.purgar(ESPERA_MAXIMA_MS);
         assert!(c.esperas_a_empujar(&todas).is_empty());
     }
 
     #[test]
-    fn un_aviso_nuevo_de_la_misma_sesion_es_otra_espera_y_se_puede_empujar_de_nuevo() {
+    fn un_aviso_repetido_de_la_misma_espera_conserva_su_hora_y_no_se_empuja_de_nuevo() {
         let mut c = Cola::nueva(30 * MIN);
         c.agregar(entrada("a", Clase::Espera, 0));
         assert_eq!(c.esperas_a_empujar(&todas).len(), 1);
+        let mut repetida = entrada("a", Clase::Espera, 500);
+        repetida.espera = Some(Espera { tipo: Tipo::Pregunta, herramienta: "Otra".into(), empujada: false });
+        c.agregar(repetida);
+        assert_eq!(c.entradas().len(), 1);
+        assert!(c.esperas_a_empujar(&todas).is_empty());
+        let e = &c.entradas()[0];
+        assert_eq!(e.desde_ms, 0);
+        let x = e.espera.as_ref().unwrap();
+        assert_eq!((x.tipo, x.herramienta.as_str(), x.empujada), (Tipo::Pregunta, "Otra", true));
+    }
+
+    #[test]
+    fn un_aviso_repetido_sin_empujar_conserva_la_hora_y_actualiza_el_resto() {
+        let mut c = Cola::nueva(30 * MIN);
+        c.agregar(entrada("a", Clase::Espera, 100));
+        let mut repetida = entrada("a", Clase::Espera, 900);
+        repetida.destino = destino(7);
+        repetida.proyecto = "nuevo".into();
+        c.agregar(repetida);
+        let e = &c.entradas()[0];
+        assert_eq!((e.desde_ms, e.destino.clone(), e.proyecto.as_str()), (100, destino(7), "nuevo"));
+        assert!(!e.espera.as_ref().unwrap().empujada);
+        // sigue ordenada por su hora original
+        c.agregar(entrada("b", Clase::Espera, 500));
+        assert_eq!(sacar_todo(&mut c, 1_000), ["a", "b"]);
+    }
+
+    #[test]
+    fn un_termino_termina_la_espera_y_la_siguiente_espera_es_otra_nueva() {
+        let mut c = Cola::nueva(30 * MIN);
+        c.agregar(entrada("a", Clase::Espera, 0));
+        assert_eq!(c.esperas_a_empujar(&todas).len(), 1);
+        c.agregar(entrada("a", Clase::Termino, 200));
+        assert_eq!((c.entradas()[0].clase, c.entradas()[0].desde_ms), (Clase::Termino, 200));
         c.agregar(entrada("a", Clase::Espera, 500));
         let otra = c.esperas_a_empujar(&todas);
         assert_eq!((otra.len(), otra[0].desde_ms), (1, 500));
     }
 
     #[test]
+    fn una_espera_atendida_se_quita_y_la_que_viene_despues_es_otra_espera() {
+        let mut c = Cola::nueva(30 * MIN);
+        c.agregar(entrada("a", Clase::Espera, 0));
+        assert_eq!(c.esperas_a_empujar(&todas).len(), 1);
+        assert_eq!(c.quitar_vistos(&|_| true), 1);
+        c.agregar(entrada("a", Clase::Espera, 900));
+        let otra = c.esperas_a_empujar(&todas);
+        assert_eq!((otra.len(), otra[0].desde_ms), (1, 900));
+    }
+
+    #[test]
+    fn el_aviso_repetido_de_otra_sesion_no_se_mezcla() {
+        let mut c = Cola::nueva(30 * MIN);
+        c.agregar(entrada("a", Clase::Espera, 0));
+        assert_eq!(c.esperas_a_empujar(&todas).len(), 1);
+        c.agregar(entrada("b", Clase::Espera, 50));
+        assert_eq!(c.esperas_a_empujar(&todas).iter().map(|e| e.clave.as_str()).collect::<Vec<_>>(), ["b"]);
+    }
+
+    #[test]
+    fn el_reloj_de_la_cola_solo_corre_si_queda_alguna_espera_sin_empujar() {
+        let mut c = Cola::nueva(30 * MIN);
+        assert!(!c.hay_esperas_sin_empujar());
+        c.agregar(entrada("t", Clase::Termino, 0));
+        assert!(!c.hay_esperas_sin_empujar());
+        c.agregar(entrada("a", Clase::Espera, 0));
+        assert!(c.hay_esperas_sin_empujar());
+        c.esperas_a_empujar(&todas);
+        assert!(!c.hay_esperas_sin_empujar()); // todas empujadas: nada que vigilar
+        c.agregar(entrada("b", Clase::Espera, 5));
+        assert!(c.hay_esperas_sin_empujar()); // una nueva lo reactiva
+        c.agregar(entrada("b", Clase::Espera, 9)); // repetida: sigue sin empujar
+        assert!(c.hay_esperas_sin_empujar());
+    }
+
+    #[test]
+    fn una_espera_repetida_ya_empujada_no_reactiva_el_reloj() {
+        let mut c = Cola::nueva(30 * MIN);
+        c.agregar(entrada("a", Clase::Espera, 0));
+        c.esperas_a_empujar(&todas);
+        c.agregar(entrada("a", Clase::Espera, 100));
+        assert!(!c.hay_esperas_sin_empujar());
+    }
+
+    #[test]
+    fn el_popup_no_se_cierra_con_un_envio_al_celular_en_vuelo() {
+        let mut c = Cola::nueva(30 * MIN);
+        assert!(c.puede_cerrarse(0, 0, 0, 0));
+        assert!(!c.puede_cerrarse(0, 0, 0, 1));
+        assert!(!c.puede_cerrarse(0, 0, 0, 3));
+        assert!(c.puede_cerrarse(0, 0, 0, 0)); // terminó el envío: ya puede
+    }
+
+    #[test]
+    fn atendida_pide_el_chat_al_frente_y_input_despues_de_empezar_la_espera() {
+        // la espera empezó hace 10 s (desde 1_000, ahora 11_000)
+        let (desde, ahora) = (1_000, 11_000);
+        // al frente + input hace 2 s (después del inicio) -> atendida
+        assert!(atendida(true, Some(2_000), desde, ahora));
+        assert!(atendida(true, Some(0), desde, ahora));
+        // al frente pero sin tocar nada desde antes de la espera -> te fuiste: NO atendida
+        assert!(!atendida(true, Some(60_000), desde, ahora));
+        assert!(!atendida(true, Some(10_001), desde, ahora));
+        // no estás en ese chat -> NO atendida aunque estés tocando todo
+        assert!(!atendida(false, Some(0), desde, ahora));
+        assert!(!atendida(false, None, desde, ahora));
+    }
+
+    #[test]
+    fn atendida_en_los_bordes_del_instante_de_inicio() {
+        let (desde, ahora) = (1_000, 11_000);
+        // último input justo en `desde` (inactivo = ahora - desde): no es posterior -> no atendida
+        assert!(!atendida(true, Some(10_000), desde, ahora));
+        // un ms después -> atendida
+        assert!(atendida(true, Some(9_999), desde, ahora));
+        // espera recién nacida (ahora == desde): ningún input puede ser posterior
+        assert!(!atendida(true, Some(0), 5_000, 5_000));
+        // reloj hacia atrás (desde > ahora): nada es posterior
+        assert!(!atendida(true, Some(0), 6_000, 5_000));
+    }
+
+    #[test]
+    fn atendida_sin_poder_medir_el_input_confia_en_el_frente() {
+        assert!(atendida(true, None, 0, 100));
+        assert!(!atendida(false, None, 0, 100));
+    }
+
+    #[test]
     fn sin_esperas_no_hay_nada_que_empujar() {
         let mut c = Cola::nueva(30 * MIN);
         assert!(c.esperas_a_empujar(&todas).is_empty());
-        assert!(!c.hay_esperas());
+        assert!(!c.hay_esperas_sin_empujar());
     }
 }
