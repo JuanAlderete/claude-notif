@@ -74,7 +74,7 @@ mod tests {
         None
     }
     fn ctx() -> Contexto<'static> {
-        Contexto { entrypoint: Some("claude-vscode"), hora: (11, 42), leer_archivo: &sin_archivo, origen: crate::origen::Origen::Vscode }
+        Contexto { entrypoint: Some("claude-vscode"), hora: (11, 42), leer_archivo: &sin_archivo, origen: crate::origen::Origen::Vscode, ahora_ms: 0, min_turno_segundos: 0 }
     }
     const STOP: &str = r#"{"hook_event_name":"Stop","session_id":"a-1","cwd":"C:/r/ordenes","last_assistant_message":"Listo."}"#;
 
@@ -119,5 +119,21 @@ mod tests {
         assert_eq!(procesar(crudo, &ctx(), &f), Resultado::Ignorado);
         assert_eq!(f.envios.get(), 0);
         assert_eq!(f.diagnosticos.borrow().len(), 1);
+    }
+
+    #[test]
+    fn un_turno_corto_no_envia_ni_lanza_pero_uno_largo_si() {
+        let pedido = r#"{"type":"user","timestamp":"2026-11-30T14:03:12Z","message":{"content":"hacé esto"}}"#;
+        let leer = |_: &str| Some(pedido.to_string());
+        let t0 = 1_796_047_392_000;
+        let con_ahora = |ahora_ms| Contexto { ahora_ms, min_turno_segundos: 30, leer_archivo: &leer, ..ctx() };
+        let crudo = r#"{"hook_event_name":"Stop","session_id":"a-1","cwd":"C:/r/ordenes","last_assistant_message":"Listo.","transcript_path":"t.jsonl"}"#;
+
+        let corto = Falso::nuevo(true, true);
+        assert_eq!(procesar(crudo, &con_ahora(t0 + 5_000), &corto), Resultado::Ignorado);
+        assert_eq!((corto.envios.get(), corto.lanzados.borrow().len()), (0, 0));
+
+        let largo = Falso::nuevo(true, true);
+        assert_eq!(procesar(crudo, &con_ahora(t0 + 252_000), &largo), Resultado::Enviado);
     }
 }

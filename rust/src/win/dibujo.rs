@@ -142,7 +142,7 @@ impl Grafica {
         } else {
             (color(GRIS_TARJETA, 0.95), color(Rgb(255, 255, 255), 0.09), color(Rgb(0xEB, 0xEB, 0xF5), 0.62), color(Rgb(0xEB, 0xEB, 0xF5), 0.38))
         };
-        let estado_txt = if aviso.worktree.is_empty() { aviso.estado.texto().to_string() } else { format!("{} · {}", aviso.estado.texto(), aviso.worktree) };
+        let estado_txt = if aviso.worktree.is_empty() { aviso.texto_estado() } else { format!("{} · {}", aviso.texto_estado(), aviso.worktree) };
 
         let f_titulo = self.formato(13.5, DWRITE_FONT_WEIGHT_SEMI_BOLD)?;
         let f_estado = self.formato(13.0, DWRITE_FONT_WEIGHT_MEDIUM)?;

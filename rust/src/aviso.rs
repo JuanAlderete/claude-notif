@@ -1,6 +1,7 @@
 //! Entrada de un hook de Claude Code -> aviso para el popup.
 
 use crate::origen::Origen;
+use crate::turno;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -42,6 +43,19 @@ pub struct Aviso {
     pub worktree: String,
     pub abrir_chat: bool,
     pub origen: Origen,
+    /// Cuánto tardó el turno que terminó (solo en "Terminó", y solo si se pudo calcular).
+    #[serde(default)]
+    pub duracion_segundos: Option<u64>,
+}
+
+impl Aviso {
+    /// El estado como se lee en la tarjeta: "Terminó en 4m 12s" si se sabe cuánto tardó.
+    pub fn texto_estado(&self) -> String {
+        match (&self.estado, self.duracion_segundos) {
+            (Estado::Termino, Some(s)) => format!("{} en {}", self.estado.texto(), turno::formatear(s)),
+            _ => self.estado.texto().to_string(),
+        }
+    }
 }
 
 pub struct Contexto<'a> {
@@ -50,6 +64,10 @@ pub struct Contexto<'a> {
     pub leer_archivo: &'a dyn Fn(&str) -> Option<String>,
     /// Dónde vive el chat; lo averigua el hook mirando su propio proceso.
     pub origen: Origen,
+    /// Ahora, en milisegundos desde 1970 (UTC). Inyectado para que los tests no dependan del reloj.
+    pub ahora_ms: i64,
+    /// Un "Terminó" de un turno más corto que esto no avisa. 0 avisa siempre.
+    pub min_turno_segundos: u64,
 }
 
 const MAX_RESUMEN: usize = 330; // ~6 líneas de la tarjeta
@@ -57,18 +75,24 @@ const MAX_RESUMEN: usize = 330; // ~6 líneas de la tarjeta
 pub fn construir_aviso(entrada: &Value, ctx: &Contexto) -> Option<Aviso> {
     let cwd = entrada.get("cwd")?.as_str()?;
     let texto_de = |k: &str| entrada.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    let mut duracion = None;
     let (estado, texto) = match entrada.get("hook_event_name").and_then(Value::as_str)? {
         "Stop" => {
+            let transcript = entrada.get("transcript_path").and_then(Value::as_str).and_then(|r| (ctx.leer_archivo)(r));
             let mut t = texto_de("last_assistant_message");
             if t.is_empty() {
-                t = entrada
-                    .get("transcript_path")
-                    .and_then(Value::as_str)
-                    .and_then(|r| (ctx.leer_archivo)(r))
-                    .map(|crudo| ultimo_texto_del_transcript(&crudo))
-                    .unwrap_or_default();
+                t = transcript.as_deref().map(ultimo_texto_del_transcript).unwrap_or_default();
             }
-            (if termina_en_pregunta(&t) { Estado::Pregunta } else { Estado::Termino }, t)
+            if termina_en_pregunta(&t) {
+                (Estado::Pregunta, t)
+            } else {
+                // Duración desconocida (transcript ausente o raro): se avisa igual, sin mostrarla.
+                duracion = transcript.as_deref().and_then(|c| turno::duracion_segundos(c, ctx.ahora_ms));
+                if duracion.is_some_and(|s| s < ctx.min_turno_segundos) {
+                    return None;
+                }
+                (Estado::Termino, t)
+            }
         }
         "Notification" => match entrada.get("notification_type").and_then(Value::as_str)? {
             "permission_prompt" => (Estado::Permiso, texto_de("message")),
@@ -91,6 +115,7 @@ pub fn construir_aviso(entrada: &Value, ctx: &Contexto) -> Option<Aviso> {
         carpeta,
         worktree,
         origen: ctx.origen.clone(),
+        duracion_segundos: duracion,
     })
 }
 
@@ -221,7 +246,7 @@ mod tests {
     }
 
     fn ctx<'a>(leer: &'a dyn Fn(&str) -> Option<String>) -> Contexto<'a> {
-        Contexto { entrypoint: Some("claude-vscode"), hora: (11, 42), leer_archivo: leer, origen: Origen::Vscode }
+        Contexto { entrypoint: Some("claude-vscode"), hora: (11, 42), leer_archivo: leer, origen: Origen::Vscode, ahora_ms: 0, min_turno_segundos: 0 }
     }
 
     fn base(extra: Value) -> Value {
@@ -429,14 +454,14 @@ mod tests {
     #[test]
     fn el_aviso_lleva_el_origen_del_contexto() {
         for origen in [Origen::Ninguno, Origen::Ventana { hwnd: 77, titulo: "⠂ x".into() }] {
-            let c = Contexto { entrypoint: Some("cli"), hora: (1, 1), leer_archivo: &sin_archivo, origen: origen.clone() };
+            let c = Contexto { entrypoint: Some("cli"), hora: (1, 1), leer_archivo: &sin_archivo, origen: origen.clone(), ahora_ms: 0, min_turno_segundos: 0 };
             assert_eq!(construir_aviso(&base(json!({ "hook_event_name": "Stop", "last_assistant_message": "ok" })), &c).unwrap().origen, origen);
         }
     }
 
     #[test]
     fn hora_con_dos_digitos() {
-        let c = Contexto { entrypoint: None, hora: (9, 5), leer_archivo: &sin_archivo, origen: Origen::Vscode };
+        let c = Contexto { entrypoint: None, hora: (9, 5), leer_archivo: &sin_archivo, origen: Origen::Vscode, ahora_ms: 0, min_turno_segundos: 0 };
         assert_eq!(construir_aviso(&base(json!({ "hook_event_name": "Stop", "last_assistant_message": "ok" })), &c).unwrap().hora, "09:05");
         assert_eq!(stop("ok").hora, "11:42");
     }
@@ -445,12 +470,120 @@ mod tests {
     fn abrir_chat_solo_con_extension_y_sesion_valida() {
         assert!(stop("ok").abrir_chat);
         for ep in [Some("cli"), None] {
-            let c = Contexto { entrypoint: ep, hora: (1, 1), leer_archivo: &sin_archivo, origen: Origen::Vscode };
+            let c = Contexto { entrypoint: ep, hora: (1, 1), leer_archivo: &sin_archivo, origen: Origen::Vscode, ahora_ms: 0, min_turno_segundos: 0 };
             assert!(!construir_aviso(&base(json!({ "hook_event_name": "Stop", "last_assistant_message": "ok" })), &c).unwrap().abrir_chat);
         }
         for sesion in [Value::Null, json!("a&b=c")] {
             let e = json!({ "hook_event_name": "Stop", "session_id": sesion, "cwd": "C:/r/a", "last_assistant_message": "ok" });
             assert!(!construir_aviso(&e, &ctx(&sin_archivo)).unwrap().abrir_chat);
         }
+    }
+
+    // --- duración del turno ---
+
+    const T0: i64 = 1_796_047_392_000; // 2026-11-30T14:03:12Z
+
+    fn pedido(ts: &str) -> String {
+        json!({ "type": "user", "timestamp": ts, "message": { "content": "hacé esto" } }).to_string()
+    }
+
+    /// Stop con transcript: `ahora` en segundos después del pedido de las 14:03:12Z, y el mínimo configurado.
+    fn stop_con_transcript(transcript: Option<String>, mensaje: &str, despues_s: i64, minimo: u64) -> Option<Aviso> {
+        let leer = move |_: &str| transcript.clone();
+        let c = Contexto { ahora_ms: T0 + despues_s * 1000, min_turno_segundos: minimo, ..ctx(&leer) };
+        construir_aviso(&base(json!({ "hook_event_name": "Stop", "last_assistant_message": mensaje, "transcript_path": "t.jsonl" })), &c)
+    }
+
+    #[test]
+    fn un_turno_largo_avisa_con_su_duracion() {
+        for (s, texto) in [(252, "Terminó en 4m 12s"), (45, "Terminó en 45s"), (3900, "Terminó en 1h 05m")] {
+            let a = stop_con_transcript(Some(pedido("2026-11-30T14:03:12Z")), "Listo.", s, 30).unwrap();
+            assert_eq!((a.estado.clone(), a.duracion_segundos), (Estado::Termino, Some(s as u64)));
+            assert_eq!(a.texto_estado(), texto);
+        }
+    }
+
+    #[test]
+    fn un_turno_mas_corto_que_el_minimo_no_avisa() {
+        assert_eq!(stop_con_transcript(Some(pedido("2026-11-30T14:03:12Z")), "Listo.", 29, 30), None);
+        assert_eq!(stop_con_transcript(Some(pedido("2026-11-30T14:03:12Z")), "Listo.", 0, 30), None);
+    }
+
+    #[test]
+    fn justo_en_el_minimo_avisa() {
+        assert!(stop_con_transcript(Some(pedido("2026-11-30T14:03:12Z")), "Listo.", 30, 30).is_some());
+        assert!(stop_con_transcript(Some(pedido("2026-11-30T14:03:12Z")), "Listo.", 0, 0).is_some());
+    }
+
+    #[test]
+    fn la_pregunta_avisa_siempre_aunque_el_turno_sea_corto() {
+        let a = stop_con_transcript(Some(pedido("2026-11-30T14:03:12Z")), "¿Sigo?", 2, 30).unwrap();
+        assert_eq!((a.estado, a.duracion_segundos), (Estado::Pregunta, None));
+    }
+
+    #[test]
+    fn las_notificaciones_avisan_siempre_aunque_el_turno_sea_corto() {
+        let leer = |_: &str| Some(pedido("2026-11-30T14:03:12Z"));
+        let c = Contexto { ahora_ms: T0 + 1000, min_turno_segundos: 30, ..ctx(&leer) };
+        for tipo in ["permission_prompt", "elicitation_dialog"] {
+            let e = base(json!({ "hook_event_name": "Notification", "notification_type": tipo, "message": "x", "transcript_path": "t.jsonl" }));
+            assert!(construir_aviso(&e, &c).is_some_and(|a| a.duracion_segundos.is_none()), "{tipo}");
+        }
+    }
+
+    #[test]
+    fn si_no_se_sabe_la_duracion_avisa_igual_sin_duracion() {
+        let casos: Vec<(&str, Option<String>, i64)> = vec![
+            ("sin transcript legible", None, 5),
+            ("transcript vacío", Some(String::new()), 5),
+            ("sin pedidos", Some(json!({ "type": "assistant", "timestamp": "2026-11-30T14:03:12Z" }).to_string()), 5),
+            ("solo tool_result", Some(json!({ "type": "user", "timestamp": "2026-11-30T14:03:12Z", "message": { "content": [{ "type": "tool_result" }] } }).to_string()), 5),
+            ("timestamp basura", Some(pedido("ayer a la tarde")), 5),
+            ("timestamp con offset", Some(pedido("2026-11-30T11:03:12-03:00")), 5),
+            ("pedido en el futuro", Some(pedido("2026-11-30T14:03:12Z")), -60),
+            ("líneas rotas", Some("{roto\n\u{0}\n".into()), 5),
+        ];
+        for (caso, transcript, s) in casos {
+            let a = stop_con_transcript(transcript, "Listo.", s, 30).unwrap_or_else(|| panic!("{caso}: no avisó"));
+            assert_eq!((a.estado.clone(), a.duracion_segundos), (Estado::Termino, None), "{caso}");
+            assert_eq!(a.texto_estado(), "Terminó", "{caso}");
+        }
+    }
+
+    #[test]
+    fn sin_transcript_path_avisa_sin_duracion() {
+        let c = Contexto { ahora_ms: T0 + 1000, min_turno_segundos: 30, ..ctx(&sin_archivo) };
+        let a = construir_aviso(&base(json!({ "hook_event_name": "Stop", "last_assistant_message": "Listo." })), &c).unwrap();
+        assert_eq!(a.duracion_segundos, None);
+    }
+
+    #[test]
+    fn el_transcript_se_lee_una_sola_vez_para_resumen_y_duracion() {
+        let lecturas = RefCell::new(0);
+        let leer = |_: &str| {
+            *lecturas.borrow_mut() += 1;
+            Some([pedido("2026-11-30T14:00:00Z"), json!({ "type": "assistant", "message": { "content": "Resumen del transcript" } }).to_string()].join("\n"))
+        };
+        let c = Contexto { ahora_ms: T0 + 60_000, min_turno_segundos: 30, ..ctx(&leer) };
+        let a = construir_aviso(&base(json!({ "hook_event_name": "Stop", "transcript_path": "t.jsonl" })), &c).unwrap();
+        assert_eq!((*lecturas.borrow(), a.resumen.as_str(), a.duracion_segundos), (1, "Resumen del transcript", Some(252)));
+    }
+
+    #[test]
+    fn un_aviso_viejo_sin_duracion_igual_se_lee() {
+        let a = stop("ok");
+        let mut v = serde_json::to_value(&a).unwrap();
+        v.as_object_mut().unwrap().remove("duracion_segundos");
+        let leido: Aviso = serde_json::from_value(v).unwrap();
+        assert_eq!(leido.duracion_segundos, None);
+        let con: Aviso = serde_json::from_str(&serde_json::to_string(&Aviso { duracion_segundos: Some(7), ..a.clone() }).unwrap()).unwrap();
+        assert_eq!(con.duracion_segundos, Some(7));
+    }
+
+    #[test]
+    fn texto_de_estado_sin_duracion_es_el_de_siempre() {
+        assert_eq!(stop("ok").texto_estado(), "Terminó");
+        let p = Aviso { estado: Estado::Pregunta, duracion_segundos: Some(90), ..stop("ok") };
+        assert_eq!(p.texto_estado(), "Te hizo una pregunta"); // la duración solo se muestra en "Terminó"
     }
 }
