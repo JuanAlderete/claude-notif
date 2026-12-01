@@ -5,11 +5,10 @@
 //! (el pedido que contestó la espera). Así el hook no relee el registro y el cálculo se puede rehacer con cualquier ventana.
 
 use crate::aviso::Estado;
-use crate::registro::Evento;
+use crate::registro::{DIA_MS, Evento};
 use crate::turno;
 use std::collections::BTreeMap;
 
-const DIA_MS: i64 = 86_400_000;
 /// Una espera de más de un día no es una respuesta: la persona dejó el chat.
 const MAX_RESPUESTA_S: u64 = 86_400;
 
