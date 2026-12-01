@@ -115,6 +115,19 @@ test("enviarAExe: un error de escritura en stdin no tira y el exe sin salida da 
   assert.equal(await r.resultado, "")
 })
 
+test("enviarAExe: la salida del hijo se acota a 4 KB (se deja de leer más allá)", async () => {
+  const { spawn, hijo } = lanzador()
+  const r = enviarAExe("x", {}, { esperar: true, timeoutMs: 1000, spawn })
+  hijo.stdout.emit("data", "a".repeat(3_000))
+  hijo.stdout.emit("data", "b".repeat(3_000))
+  hijo.stdout.emit("data", "c".repeat(3_000))
+  hijo.emit("close", 0)
+  const salida = (await r.resultado) as string
+  assert.equal(salida.length, 4_096)
+  assert.equal(salida.endsWith("b"), true)
+  assert.equal(hijo.stdout.listenerCount("data"), 0)
+})
+
 test("enviarAExe: vencido el plazo mata al exe y da null", async () => {
   const { spawn, hijo } = lanzador()
   const r = enviarAExe("x", {}, { esperar: true, timeoutMs: 20, spawn })
@@ -194,11 +207,27 @@ test("sesión desconocida que resulta ser subagente no avisa", async () => {
   assert.equal(envios.length, 0)
 })
 
-test("si la consulta de la sesión falla igual avisa, con la carpeta del plugin", async () => {
+test("si la consulta de la sesión falla, el turno NO avisa (no se sabe si es subagente) pero permisos y preguntas sí, con la carpeta del plugin", async () => {
   const { manejar, envios } = armar({ obtener: async () => { throw new Error("sin red") } })
   await manejar(inicia("ses_n")); await manejar(termina("ses_n"))
+  await manejar(inicia("ses_n")); await manejar(ev("session.execution.failed", { sessionID: "ses_n", error: { message: "x" } }))
+  assert.equal(envios.length, 0)
+  await manejar(ev("form.created", { form: { id: "f", sessionID: "ses_n", title: "Q", metadata: { kind: "question" }, fields: [] } }))
   assert.equal(envios.length, 1)
   assert.equal(envios[0].payload.cwd, "C:\\plugin")
+})
+
+test("un renamed de sesión desconocida no cuenta como información completa: el turno no avisa", async () => {
+  const { manejar, envios } = armar({ obtener: async () => { throw new Error("sin red") } })
+  await manejar(ev("session.renamed", { sessionID: "ses_n", title: "T" }))
+  await manejar(inicia("ses_n")); await manejar(termina("ses_n"))
+  assert.equal(envios.length, 0)
+})
+
+test("consulta que no trae carpeta tampoco es información completa para un turno", async () => {
+  const { manejar, envios } = armar({ obtener: async () => ({}) })
+  await manejar(inicia("ses_n")); await manejar(termina("ses_n"))
+  assert.equal(envios.length, 0)
 })
 
 test("un fallo del turno avisa como error", async () => {
@@ -219,10 +248,24 @@ test("abortar (interrupted) no lanza nada", async () => {
 test("una pregunta lanza el exe sin esperar", async () => {
   const { manejar, envios } = armar()
   await manejar(creada("ses_r"))
-  await manejar(ev("form.created", { form: { id: "f", sessionID: "ses_r", title: "Q", fields: [{ key: "q", description: "¿A o B?" }] } }))
+  await manejar(ev("form.created", { form: { id: "f", sessionID: "ses_r", title: "Q", metadata: { kind: "question" }, fields: [{ key: "q", description: "¿A o B?" }] } }))
   assert.equal(envios.length, 1)
   assert.equal(envios[0].esperar, false)
   assert.equal(envios[0].payload.pregunta, "¿A o B?")
+})
+
+test("form.created que no es pregunta no lanza el exe", async () => {
+  const { manejar, envios } = armar()
+  await manejar(creada("ses_r"))
+  await manejar(ev("form.created", { form: { id: "f", sessionID: "ses_r", title: "Auth", metadata: { kind: "oauth" }, fields: [] } }))
+  assert.equal(envios.length, 0)
+})
+
+test("un evento ignorado (delta de texto) no genera promesa: el manejador devuelve undefined", () => {
+  const { manejar } = armar()
+  assert.equal(manejar(ev("session.text.delta", { sessionID: "ses_r", delta: "a" })), undefined)
+  assert.equal(manejar(null), undefined)
+  assert.equal(manejar(ev("session.execution.started", { sessionID: "ses_r" })), undefined)
 })
 
 const pedido = (id = "per_1", s = "ses_r") => ev("permission.asked", { id, sessionID: s, action: "bash", resources: ["git push"] })
@@ -269,6 +312,73 @@ test("permiso: si la persona contesta en opencode primero, se cancela al exe y n
   envios[0].hijo.salida = '{"decision":"allow"}'
   await manejar(ev("permission.replied", { sessionID: "ses_r", requestID: "per_3", reply: "reject" }))
   await p
+  assert.deepEqual(respuestas, [])
+})
+
+test("permiso: replied llega mientras se consulta la sesión => no se lanza el exe ni se responde", async () => {
+  let liberar: (v: any) => void = () => {}
+  const { manejar, envios, respuestas } = armar({ obtener: () => new Promise((r) => (liberar = r)) })
+  const p = manejar(pedido("per_race"))
+  await manejar(ev("permission.replied", { sessionID: "ses_r", requestID: "per_race", reply: "once" }))
+  liberar({ directorio: "C:\\d" })
+  await p
+  assert.equal(envios.length, 0)
+  assert.deepEqual(respuestas, [])
+})
+
+test("permiso: replied antes que asked tampoco lanza nada", async () => {
+  const { manejar, envios } = armar()
+  await manejar(ev("permission.replied", { sessionID: "ses_r", requestID: "per_pre", reply: "once" }))
+  await manejar(pedido("per_pre"))
+  assert.equal(envios.length, 0)
+})
+
+test("permiso: un asked re-entregado después de completarse no lanza ni responde otra vez", async () => {
+  const { manejar, envios, respuestas } = armar()
+  const p = manejar(pedido("per_dup"))
+  await dejarCorrer()
+  envios[0].hijo.salida = '{"decision":"allow"}'
+  envios[0].hijo.emit("close", 0)
+  await p
+  await manejar(pedido("per_dup"))
+  assert.equal(envios.length, 1)
+  assert.deepEqual(respuestas, [["ses_r", "per_dup", "once"]])
+})
+
+test("permiso: cancelarPendientes (reconexión) cancela al exe, no responde, y un asked re-entregado vuelve a lanzar", async () => {
+  const { manejar, envios, respuestas } = armar()
+  const p = manejar(pedido("per_rc"))
+  await dejarCorrer()
+  envios[0].hijo.salida = '{"decision":"allow"}'
+  manejar.cancelarPendientes()
+  await p
+  assert.deepEqual(respuestas, [])
+  const p2 = manejar(pedido("per_rc"))
+  await dejarCorrer()
+  assert.equal(envios.length, 2)
+  envios[1].hijo.emit("close", 0)
+  await p2
+})
+
+test("permiso: cancelarPendientes mientras se consulta la sesión => no se lanza el exe", async () => {
+  let liberar: (v: any) => void = () => {}
+  const { manejar, envios } = armar({ obtener: () => new Promise((r) => (liberar = r)) })
+  const p = manejar(pedido("per_x"))
+  manejar.cancelarPendientes()
+  liberar({ directorio: "d" })
+  await p
+  assert.equal(envios.length, 0)
+})
+
+test("permiso: cerrar (abort del plugin) cancela pendientes, no responde y deja de aceptar permisos", async () => {
+  const { manejar, envios, respuestas } = armar()
+  const p = manejar(pedido("per_c1"))
+  await dejarCorrer()
+  envios[0].hijo.salida = '{"decision":"allow"}'
+  manejar.cerrar()
+  await p
+  await manejar(pedido("per_c2"))
+  assert.equal(envios.length, 1)
   assert.deepEqual(respuestas, [])
 })
 

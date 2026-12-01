@@ -13,9 +13,9 @@
 //   session.created / session.renamed       directorio, padre (subagente) y título de la sesión
 //   session.execution.started               arranca el reloj del turno
 //   session.text.ended                      último texto del asistente (es el resumen: no hace falta pedirlo al SDK)
-//   session.execution.succeeded / .failed   fin del turno; `interrupted` (el usuario abortó) no avisa
+//   session.execution.succeeded / .failed   fin del turno; `interrupted` (el usuario abortó) no avisa y cierra el turno
 //   permission.asked / permission.replied   permiso pedido / ya resuelto (lo respondió la persona en opencode)
-//   form.created                            pregunta del agente
+//   form.created                            pregunta del agente (solo `metadata.kind === "question"`)
 //
 // Instalación: este archivo es el plugin entero (un solo .ts, solo módulos de node). `EXE` lo reemplaza el instalador;
 // sin reemplazo se usa la variable CLAUDE_NOTIF_EXE; sin ninguno de los dos, el plugin queda apagado en silencio.
@@ -33,6 +33,8 @@ const EXE = "__CLAUDE_NOTIF_EXE__"
 const MAX_ENTRADAS = 200
 const MAX_TEXTO_GUARDADO = 2_000
 const MAX_TEXTO_PAYLOAD = 1_000
+const MAX_SALIDA_EXE = 4_096 // la decisión del exe es una línea corta: no se lee más que esto
+const HERRAMIENTAS_DE_COMANDO = new Set(["bash"]) // sus recursos pueden ser un patrón (con * o ?), no el comando literal
 
 export type InfoSesion = { directorio?: string; padre?: string; titulo?: string }
 
@@ -63,6 +65,11 @@ export function recortar(texto: string, max: number): string {
   return ultimo >= 0xd800 && ultimo <= 0xdbff ? corte.slice(0, -1) : corte
 }
 
+/** Un conjunto que no crece sin límite: al pasarse se descarta lo más viejo. */
+function acotarConjunto(conjunto: Set<string>): void {
+  while (conjunto.size > MAX_ENTRADAS) conjunto.delete(conjunto.values().next().value as string)
+}
+
 /** Los mapas del estado no crecen sin límite: al pasarse se descarta lo más viejo. */
 function acotar<V>(mapa: Map<string, V>): void {
   while (mapa.size > MAX_ENTRADAS) mapa.delete(mapa.keys().next().value as string)
@@ -70,6 +77,23 @@ function acotar<V>(mapa: Map<string, V>): void {
 
 const esObjeto = (v: unknown): v is Record<string, any> => typeof v === "object" && v !== null
 const texto = (v: unknown): string | undefined => (typeof v === "string" ? v : undefined)
+
+/**
+ * El efecto completo del permiso, o "" (sin acción: el exe no ofrece Permitir y la tarjeta cae al nombre de la herramienta).
+ * Solo vale con UN recurso de texto y nada filtrado; en bash el recurso puede ser un patrón (* o ?), así que se prefiere
+ * el comando literal de `metadata.command` y, sin él, un patrón no cuenta. Un texto de más de 1000 no se trunca: se omite.
+ */
+function accionCompleta(herramienta: string, d: Record<string, any>): string {
+  let candidata: string | undefined
+  if (HERRAMIENTAS_DE_COMANDO.has(herramienta.toLowerCase())) candidata = texto(d.metadata?.command)
+  if (candidata === undefined) {
+    const r = d.resources
+    if (!Array.isArray(r) || r.length !== 1 || typeof r[0] !== "string") return ""
+    candidata = r[0]
+    if (HERRAMIENTAS_DE_COMANDO.has(herramienta.toLowerCase()) && /[*?]/.test(candidata)) return ""
+  }
+  return candidata.length > MAX_TEXTO_PAYLOAD ? "" : candidata
+}
 
 export function recordarSesion(estado: Estado, id: string, cambios: InfoSesion): void {
   const previa = estado.sesiones.get(id)
@@ -104,7 +128,8 @@ export function interpretar(estado: Estado, evento: unknown, ahoraMs: number): I
     }
     case "session.renamed": {
       const titulo = texto(d.title)
-      if (sesion && titulo !== undefined) recordarSesion(estado, sesion, { titulo })
+      // solo una sesión ya conocida: un renamed suelto no es información completa (ni directorio ni padre)
+      if (sesion && titulo !== undefined && estado.sesiones.has(sesion)) recordarSesion(estado, sesion, { titulo })
       return null
     }
     case "session.execution.started": {
@@ -124,7 +149,11 @@ export function interpretar(estado: Estado, evento: unknown, ahoraMs: number): I
       return null
     }
     case "session.execution.interrupted": {
-      if (sesion) cerrarTurno(estado, sesion, ahoraMs)
+      if (sesion) {
+        cerrarTurno(estado, sesion, ahoraMs)
+        estado.cerrados.set(sesion, true) // un succeeded/failed tardío de este turno abortado no avisa
+        acotar(estado.cerrados)
+      }
       return null
     }
     case "session.execution.succeeded":
@@ -140,8 +169,8 @@ export function interpretar(estado: Estado, evento: unknown, ahoraMs: number): I
     case "permission.asked": {
       const id = texto(d.id)
       if (!id || !sesion) return null
-      const recursos: string[] = Array.isArray(d.resources) ? d.resources.filter((r: unknown): r is string => typeof r === "string") : []
-      return { tipo: "permiso", sesion, id, herramienta: texto(d.action) ?? "", accion: recursos.join(", ") }
+      const herramienta = texto(d.action) ?? ""
+      return { tipo: "permiso", sesion, id, herramienta, accion: accionCompleta(herramienta, d) }
     }
     case "permission.replied": {
       const id = texto(d.requestID)
@@ -150,7 +179,7 @@ export function interpretar(estado: Estado, evento: unknown, ahoraMs: number): I
     case "form.created": {
       const form = d.form
       const sesionForm = esObjeto(form) ? texto(form.sessionID) : undefined
-      if (!esObjeto(form) || !sesionForm) return null
+      if (!esObjeto(form) || !sesionForm || form.metadata?.kind !== "question") return null
       const campo = Array.isArray(form.fields) && esObjeto(form.fields[0]) ? form.fields[0] : {}
       return { tipo: "pregunta", sesion: sesionForm, texto: texto(campo.description) ?? texto(campo.title) ?? texto(form.title) ?? "" }
     }
@@ -179,7 +208,7 @@ export function armarPayload(
     case "permiso":
       campos.evento = "permiso"
       campos.herramienta = interp.herramienta
-      campos.accion = recortar(interp.accion, MAX_TEXTO_PAYLOAD)
+      campos.accion = interp.accion.length > MAX_TEXTO_PAYLOAD ? "" : interp.accion // nunca un efecto truncado
       break
     case "pregunta":
       campos.evento = "pregunta"
@@ -249,7 +278,14 @@ export function enviarAExe(exe: string, payload: unknown, op: { esperar: boolean
     if (op.esperar) {
       let salida = ""
       hijo.stdout.setEncoding?.("utf8")
-      hijo.stdout.on("data", (trozo: string) => (salida += trozo))
+      const alLeer = (trozo: string) => {
+        salida += trozo.length > MAX_SALIDA_EXE - salida.length ? trozo.slice(0, MAX_SALIDA_EXE - salida.length) : trozo
+        if (salida.length >= MAX_SALIDA_EXE) {
+          hijo.stdout.removeListener?.("data", alLeer) // más allá no se acumula nada; resume() vacía el pipe para no frenar al exe
+          hijo.stdout.resume?.()
+        }
+      }
+      hijo.stdout.on("data", alLeer)
       hijo.on("close", () => cerrar(salida))
       temporizador = setTimeout(() => {
         matar()
@@ -271,6 +307,14 @@ export function enviarAExe(exe: string, payload: unknown, op: { esperar: boolean
   }
 }
 
+export type Manejador = {
+  (evento: unknown): Promise<void> | undefined
+  /** Reconexión del stream: cancela los exe pendientes y descarta lo que esté a medio lanzar. */
+  cancelarPendientes: () => void
+  /** Limpieza del plugin: cancela todo y no acepta más permisos. */
+  cerrar: () => void
+}
+
 export type Dependencias = {
   pid: number | undefined
   directorioPlugin: string
@@ -281,29 +325,41 @@ export type Dependencias = {
   registrarError: (clase: string, error: unknown) => void
 }
 
-/** El manejador de eventos: una función que opencode puede llamar sin esperar y que nunca tira. */
-export function crearManejador(deps: Dependencias): (evento: unknown) => Promise<void> {
+/**
+ * El manejador de eventos: una función que opencode puede llamar sin esperar y que nunca tira. Interpreta el evento de
+ * forma síncrona y solo devuelve una promesa cuando hay algo que hacer (los deltas de texto y demás ruido no cuestan nada).
+ */
+export function crearManejador(deps: Dependencias): Manejador {
   const estado = nuevoEstado()
   const pendientes = new Map<string, Envio>() // permisos esperando la decisión del exe
+  const resueltos = new Set<string>() // permisos que la persona ya contestó en opencode (replied puede llegar antes que asked)
+  const manejados = new Set<string>() // permisos ya atendidos: un asked re-entregado tras reconectar no repite nada
+  let epoca = 0 // sube al cancelar: lo que empezó en una época anterior no lanza ni responde
+  let cerrado = false
 
-  async function infoDe(sesion: string): Promise<InfoSesion> {
+  async function infoDe(sesion: string): Promise<{ info: InfoSesion; completa: boolean }> {
     const guardada = estado.sesiones.get(sesion)
-    if (guardada) return guardada
+    if (guardada?.directorio) return { info: guardada, completa: true }
     try {
       recordarSesion(estado, sesion, await deps.obtenerSesion(sesion))
     } catch (error) {
       deps.registrarError("sesion", error)
     }
-    return estado.sesiones.get(sesion) ?? {}
+    const info = estado.sesiones.get(sesion) ?? {}
+    return { info, completa: Boolean(info.directorio) }
   }
 
-  async function atenderPermiso(interp: Extract<Interpretacion, { tipo: "permiso" }>, payload: Payload): Promise<void> {
-    if (pendientes.has(interp.id)) return
+  const vigente = (id: string, desde: number) => !cerrado && desde === epoca && !resueltos.has(id)
+
+  async function atenderPermiso(interp: Extract<Interpretacion, { tipo: "permiso" }>, payload: Payload, desde: number): Promise<void> {
+    if (manejados.has(interp.id) || !vigente(interp.id, desde)) return
+    manejados.add(interp.id)
+    acotarConjunto(manejados)
     const envio = deps.enviar(payload, { esperar: true })
     pendientes.set(interp.id, envio)
     const decision = leerDecision((await envio.resultado) ?? "")
-    pendientes.delete(interp.id)
-    if (!decision) return
+    if (pendientes.get(interp.id) === envio) pendientes.delete(interp.id)
+    if (!decision || !vigente(interp.id, desde)) return
     try {
       await deps.responder(interp.sesion, interp.id, decision)
     } catch (error) {
@@ -311,32 +367,58 @@ export function crearManejador(deps: Dependencias): (evento: unknown) => Promise
     }
   }
 
-  async function atender(interp: Interpretacion): Promise<void> {
-    if (interp.tipo === "permiso_resuelto") {
-      pendientes.get(interp.id)?.cancelar()
-      pendientes.delete(interp.id)
-      return
-    }
-    const info = await infoDe(interp.sesion)
-    if (interp.tipo === "turno" && info.padre) return // el aviso es del turno del usuario, no del de un subagente
-    const payload = armarPayload(interp, info, { pid: deps.pid, directorioPlugin: deps.directorioPlugin })
-    if (!payload) return
+  async function atender(interp: Exclude<Interpretacion, { tipo: "permiso_resuelto" }>): Promise<void> {
+    const desde = epoca
     try {
-      if (interp.tipo === "permiso") await atenderPermiso(interp, payload)
+      if (interp.tipo === "permiso" && (manejados.has(interp.id) || !vigente(interp.id, desde))) return
+      const { info, completa } = await infoDe(interp.sesion)
+      // sin datos completos no se sabe si es un subagente: el aviso de turno se calla (permisos y preguntas sí avisan)
+      if (interp.tipo === "turno" && (!completa || info.padre)) return
+      if (cerrado || desde !== epoca) return
+      const payload = armarPayload(interp, info, { pid: deps.pid, directorioPlugin: deps.directorioPlugin })
+      if (!payload) return
+      if (interp.tipo === "permiso") await atenderPermiso(interp, payload, desde)
       else deps.enviar(payload, { esperar: false })
     } catch (error) {
       deps.registrarError("enviar", error)
     }
   }
 
-  return async (evento) => {
+  function cancelarPendientes() {
+    epoca++
+    for (const [id, envio] of pendientes) {
+      manejados.delete(id) // nunca se respondió: si opencode lo vuelve a entregar, se atiende de nuevo
+      envio.cancelar()
+    }
+    pendientes.clear()
+  }
+
+  const manejador = ((evento: unknown): Promise<void> | undefined => {
+    let interp: Interpretacion | null
     try {
-      const interp = interpretar(estado, evento, deps.ahora())
-      if (interp) await atender(interp)
+      interp = interpretar(estado, evento, deps.ahora())
     } catch (error) {
       deps.registrarError("manejar", error)
+      return undefined
     }
+    if (!interp) return undefined
+    if (interp.tipo === "permiso_resuelto") {
+      // síncrono: debe quedar anotado antes de que un asked en vuelo (esperando infoDe) llegue a lanzar el exe
+      resueltos.add(interp.id)
+      acotarConjunto(resueltos)
+      const envio = pendientes.get(interp.id)
+      pendientes.delete(interp.id)
+      envio?.cancelar()
+      return undefined
+    }
+    return atender(interp)
+  }) as Manejador
+  manejador.cancelarPendientes = cancelarPendientes
+  manejador.cerrar = () => {
+    cerrado = true
+    cancelarPendientes()
   }
+  return manejador
 }
 
 // ───────────────────────────── plugin de opencode ─────────────────────────────
@@ -398,17 +480,19 @@ async function setup(ctx: any): Promise<(() => Promise<void>) | undefined> {
       try {
         for await (const evento of ctx.event.subscribe({ signal: abortar.signal })) {
           if (evento?.type !== "server.connected") espera = REINTENTO_MIN_MS
-          void manejar(evento) // sin esperar: un permiso pendiente no debe frenar la lectura de eventos
+          void manejar(evento) // sin esperar (y sin promesa para lo que se ignora): un permiso pendiente no frena la lectura
         }
       } catch {
         // el stream se cae si el servidor reinicia: se reconecta
       }
+      manejar.cancelarPendientes() // los permisos pendientes de la conexión anterior ya no se pueden responder con seguridad
       await esperar(espera, abortar.signal)
       espera = Math.min(espera * 2, REINTENTO_MAX_MS)
     }
   })()
   return async () => {
     abortar.abort()
+    manejar.cerrar()
     await escuchando
   }
 }

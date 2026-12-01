@@ -87,14 +87,16 @@ test("failed sin error utilizable igual es fallo (mensaje vacío, no undefined)"
   }
 })
 
-test("interrupted (el usuario aborta) no notifica y limpia el turno", () => {
+test("interrupted (el usuario aborta) no notifica, limpia el turno y lo cierra: un succeeded tardío tampoco avisa", () => {
   const e = nuevoEstado()
   interpretar(e, inicia(), 0)
   interpretar(e, texto("a medias"), 1)
   assert.equal(interpretar(e, ev("session.execution.interrupted", { sessionID: S1, reason: "user" }), 2), null)
-  const r = interpretar(e, termina(), 9_000)
-  assert.equal(r.duracion, undefined)
-  assert.equal(r.texto, "")
+  assert.equal(interpretar(e, termina(), 9_000), null)
+  assert.equal(interpretar(e, ev("session.execution.failed", { sessionID: S1, error: { message: "x" } }), 9_001), null)
+  // un turno nuevo vuelve a avisar
+  interpretar(e, inicia(), 10_000)
+  assert.equal(interpretar(e, termina(), 12_000)?.duracion, 2)
 })
 
 test("el texto guardado se acota para no retener mensajes gigantes", () => {
@@ -112,9 +114,31 @@ test("eventos desconocidos o malformados se ignoran sin tirar", () => {
   for (const r of raros) assert.equal(interpretar(e, r, 0), null, JSON.stringify(r))
 })
 
-test("permission.asked arma el permiso con herramienta y recursos", () => {
-  const r = interpretar(nuevoEstado(), ev("permission.asked", { id: "per_1", sessionID: S1, action: "external_directory", resources: ["C:/a/*", "C:/b/*"], save: [] }), 0)
-  assert.deepEqual(r, { tipo: "permiso", sesion: S1, id: "per_1", herramienta: "external_directory", accion: "C:/a/*, C:/b/*" })
+test("permission.asked con un único recurso arma el permiso con herramienta y acción completa", () => {
+  const r = interpretar(nuevoEstado(), ev("permission.asked", { id: "per_1", sessionID: S1, action: "external_directory", resources: ["C:/a/*"], save: [] }), 0)
+  assert.deepEqual(r, { tipo: "permiso", sesion: S1, id: "per_1", herramienta: "external_directory", accion: "C:/a/*" })
+})
+
+test("permission.asked: la acción es el efecto completo o nada (varios recursos, vacío, no-texto, enorme => sin acción)", () => {
+  const accion = (resources: unknown, action = "read", metadata?: unknown) =>
+    interpretar(nuevoEstado(), ev("permission.asked", { id: "p", sessionID: S1, action, resources, metadata }), 0)?.accion
+  assert.equal(accion(["C:/a/*", "C:/b/*"]), "")
+  assert.equal(accion([]), "")
+  assert.equal(accion([4]), "")
+  assert.equal(accion(["ls", 4]), "")
+  assert.equal(accion("ls"), "")
+  assert.equal(accion(["x".repeat(1_001)]), "")
+  assert.equal(accion(["x".repeat(1_000)]), "x".repeat(1_000))
+})
+
+test("permission.asked de bash: un patrón con comodín no es el comando; el comando literal de metadata sí", () => {
+  const accion = (resources: unknown, metadata?: unknown) =>
+    interpretar(nuevoEstado(), ev("permission.asked", { id: "p", sessionID: S1, action: "bash", resources, metadata }), 0)?.accion
+  assert.equal(accion(["git push *"]), "")
+  assert.equal(accion(["rm ?.txt"]), "")
+  assert.equal(accion(["git push origin"]), "git push origin")
+  assert.equal(accion(["git push *"], { command: "git push origin main" }), "git push origin main")
+  assert.equal(accion(["git push *"], { command: 5 }), "")
 })
 
 test("permission.asked sin recursos ni acción: campos vacíos, sigue siendo un permiso", () => {
@@ -127,9 +151,9 @@ test("permission.asked sin id o sin sesión se ignora (no se podría responder)"
   assert.equal(interpretar(nuevoEstado(), ev("permission.asked", { id: "per_3", action: "bash" }), 0), null)
 })
 
-test("recursos que no son texto se descartan", () => {
+test("recursos que no son texto: no hay acción (antes se filtraba y se unía, mostrando solo una parte del efecto)", () => {
   const r = interpretar(nuevoEstado(), ev("permission.asked", { id: "p", sessionID: S1, action: "bash", resources: ["ls", 4, null, "pwd"] }), 0)
-  assert.equal(r.accion, "ls, pwd")
+  assert.equal(r.accion, "")
 })
 
 test("permission.replied avisa que se resolvió en opencode", () => {
@@ -143,8 +167,13 @@ test("form.created de tipo pregunta usa la descripción del primer campo", () =>
   assert.deepEqual(interpretar(nuevoEstado(), ev("form.created", { form }), 0), { tipo: "pregunta", sesion: S1, texto: "Do you prefer A or B?" })
 })
 
+test("form.created que no es de tipo pregunta se ignora", () => {
+  const f = (metadata: unknown) => ({ form: { id: "f", sessionID: S1, title: "Auth", metadata, fields: [{ key: "k", description: "d" }] } })
+  for (const m of [undefined, {}, { kind: "oauth" }, { kind: 5 }, null]) assert.equal(interpretar(nuevoEstado(), ev("form.created", f(m)), 0), null, JSON.stringify(m))
+})
+
 test("form.created sin descripción cae al título del campo, luego al del formulario", () => {
-  const f = (fields: unknown) => ({ form: { id: "f", sessionID: S1, title: "Questions", fields } })
+  const f = (fields: unknown) => ({ form: { id: "f", sessionID: S1, title: "Questions", metadata: { kind: "question" }, fields } })
   assert.equal(interpretar(nuevoEstado(), ev("form.created", f([{ key: "q", title: "Elegí" }])), 0).texto, "Elegí")
   assert.equal(interpretar(nuevoEstado(), ev("form.created", f([])), 0).texto, "Questions")
   assert.equal(interpretar(nuevoEstado(), ev("form.created", f(undefined)), 0).texto, "Questions")
@@ -162,12 +191,12 @@ test("session.created guarda directorio y padre en el estado; renamed guarda el 
   assert.deepEqual(e.sesiones.get("ses_hijo"), { directorio: "C:\\otro", padre: "ses_padre", titulo: "Un título" })
 })
 
-test("session.created de raíz no tiene padre; renamed antes de created crea la entrada", () => {
+test("session.created de raíz no tiene padre; renamed de una sesión desconocida NO crea entrada (no es información completa)", () => {
   const e = nuevoEstado()
   interpretar(e, creada("ses_r"), 0)
   assert.equal(e.sesiones.get("ses_r").padre, undefined)
   interpretar(e, ev("session.renamed", { sessionID: "ses_x", title: "T" }), 0)
-  assert.equal(e.sesiones.get("ses_x").titulo, "T")
+  assert.equal(e.sesiones.has("ses_x"), false)
 })
 
 test("el mapa de sesiones está acotado: no crece sin límite", () => {
