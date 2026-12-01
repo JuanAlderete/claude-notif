@@ -6,6 +6,15 @@ está esperando, y con un clic te lleva a él, sea un chat de la extensión de V
 - **Terminó**: tarjeta oscura que se va sola a los 8 segundos.
 - **Te toca** (pide permiso o te hizo una pregunta): tarjeta teñida con el color de énfasis de Windows, que queda
   hasta que la cierres o vayas al chat, con un sonido suave.
+- **Permitir o rechazar desde la tarjeta**: cuando Claude pide permiso para una herramienta, la tarjeta muestra qué
+  quiere hacer (el comando de Bash, o la ruta del archivo que va a editar) con dos botones, **Permitir** y
+  **Rechazar**. Con un clic le contestás a Claude sin cambiar de ventana. El clic en el resto de la tarjeta sigue
+  llevándote al chat, y ahí aparece el diálogo de siempre. Las preguntas (`AskUserQuestion`) y los planes
+  (`ExitPlanMode`) no llevan botones: hay que contestarlos en el chat (la tarjeta muestra la pregunta o la primera
+  línea del plan). Si la acción no se ve completa en la tarjeta (un comando largo o con varias líneas, o un subagente
+  o un `WebFetch`, que se resumen con su descripción o su URL y dejan afuera el prompt), solo queda
+  **Rechazar** y un aviso para responder en el chat: nunca se aprueba algo que no se puede leer entero. Los botones
+  ignoran los clics durante los primeros 600 ms, para que un clic apurado no apruebe nada por accidente.
 - Muestra el proyecto (con sus iniciales en un color fijo), el estado, la hora y un resumen de hasta 6 líneas. Si el
   chat corre en un worktree de Claude (`.claude/worktrees/<nombre>`), muestra el repo y el nombre del worktree.
 - **Clic**: trae al frente la ventana de VS Code del proyecto (y abre esa sesión de la extensión), o la ventana de
@@ -41,8 +50,9 @@ copy target\release\claude-notif.exe ..\
 
 `instalar` hace tres cosas, todas en tu usuario (sin permisos de administrador):
 
-1. Agrega los hooks `Stop` y `Notification` a `~/.claude/settings.json`, sin tocar los que ya tenés, y deja una copia
-   en `settings.json.antes-notificaciones.bak`.
+1. Agrega los hooks `Stop`, `Notification` y `PermissionRequest` a `~/.claude/settings.json`, sin tocar los que ya
+   tenés, y deja una copia en `settings.json.antes-notificaciones.bak`. El de `PermissionRequest` lleva `timeout` 360
+   porque espera tu respuesta. Si ya tenías una instalación anterior, volvé a correr `instalar`: suma solo el hook nuevo.
 2. Registra el remitente "Claude Code" para el Centro de notificaciones.
 3. Registra el protocolo `claude-notif://`, que usa el clic desde el Centro de notificaciones.
 
@@ -50,8 +60,8 @@ Las sesiones de Claude Code que ya estaban abiertas toman los hooks al reiniciar
 
 ## Desinstalar
 
-1. Sacá de `~/.claude/settings.json` las entradas de `Stop` y `Notification` que llaman a `claude-notif.exe hook`
-   (o restaurá el `.bak`).
+1. Sacá de `~/.claude/settings.json` las entradas de `Stop`, `Notification` y `PermissionRequest` que llaman a
+   `claude-notif.exe hook` (o restaurá el `.bak`).
 2. Borrá las claves `HKCU\Software\Classes\claude-notif` y `HKCU\Software\Classes\AppUserModelId\Claude.Notificaciones`.
 3. Borrá la carpeta.
 
@@ -67,7 +77,20 @@ Claude Code ──hook (stdin JSON)──> claude-notif.exe hook ──named pip
 - `src/` tiene la lógica pura (con tests): armar el aviso, worktrees, colores y contraste, posiciones de la pila,
   curvas de animación, la URI del protocolo y la elección de ventana.
 - `src/win/` tiene solo las llamadas a Windows: pipe, popup, dibujo, toast, ventanas, abrir e instalar.
-- El hook nunca frena a Claude Code: sale con 0 y no espera al popup.
+- El hook nunca rompe a Claude Code: siempre sale con 0. Solo espera en un `PermissionRequest` con botones, hasta
+  `permiso_espera_segundos` (300 por defecto, tope 340; se cambia en `%APPDATA%\claude-notif\ajustes.json`). Si
+  llega la decisión de la tarjeta, la imprime (`allow`, o `deny` con el mensaje "Rechazado desde la notificación").
+  En cualquier otro caso no imprime nada y Claude Code muestra su diálogo normal: tiempo vencido, error, tarjeta
+  cerrada con la ✕ o reemplazada por otra del mismo chat, clic en el cuerpo, chat al frente, pantalla completa o
+  bloqueada, popup cerrado. Si ya estás mirando ese chat, ni siquiera espera.
+- El pipe lleva el aviso con un id de pedido. El popup confirma y deja la conexión abierta; cuando la tarjeta se
+  resuelve, escribe un byte (permitir, rechazar o sin decisión) y el hook lo lee. Cada pedido se resuelve una sola vez.
+- El aviso `permission_prompt` de `Notification` sigue funcionando para las instalaciones que no volvieron a correr
+  `instalar` (sin botones). Si la sesión ya tiene una tarjeta del `PermissionRequest`, se descarta y nunca la
+  reemplaza.
+- Una tarjeta con botones no sobrevive al hook que la espera: vence con su plazo, a los 10 s si ningún hook se
+  engancha, o en cuanto el hook desaparece (el popup lo detecta mirando el pipe cada segundo). Todo lo que espera el
+  hook (enganche y decisión) comparte un solo tope de `permiso_espera_segundos`.
 - El protocolo `claude-notif://` se puede invocar desde un navegador, así que solo acepta carpetas locales
   (`C:\...`), nunca rutas de red.
 

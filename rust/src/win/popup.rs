@@ -2,10 +2,14 @@
 //! pipe (avisos), mouse, timers puntuales y SetWinEventHook (ventana al frente). Sin polling.
 
 use super::dibujo::{self, ANCHO, CERRAR, Grafica, MARGEN};
+use super::pipe::Recepcion;
 use crate::animacion::{cubica_entrada, quintica_salida};
 use crate::aviso::{Aviso, Estado};
 use crate::arranque::{Arranque, arrancar};
+use crate::botones::{self, Boton};
 use crate::origen::Origen;
+use crate::pendientes::{Estado as EstadoPedido, PENDIENTES, ahora_ms};
+use crate::permiso::{Decision, Mensaje, Pedido, leer_mensaje, notificacion_redundante};
 use crate::{foco, pila, uri};
 use std::cell::{Cell, RefCell};
 use std::sync::Mutex;
@@ -31,14 +35,19 @@ const AIRE_ARRIBA: f32 = 16.0; // la ✕ sobresale 8 DIP y el hover sube 2
 const ALTO_MAXIMO: f32 = 760.0;
 const MAX_VISIBLES: usize = 4;
 const SALIDA: f32 = 420.0;
+const ENTRADA_MS: u64 = 520;
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_AVISO: u32 = WM_APP + 1;
 const WM_FOCO: u32 = WM_APP + 2;
+const WM_VENCIDO: u32 = WM_APP + 3;
 const T_REGION: usize = 1;
 const T_INACTIVO: usize = 2;
 const T_AUTO: usize = 0x1_0000;
 const T_QUITAR: usize = 0x2_0000;
+const T_PEDIDO: usize = 0x3_0000;
+/// Un pedido nacido con el popup espera este rato a que su hook se enganche; si no, la tarjeta sale.
+const ENGANCHE_MS: u64 = 10_000;
 const AUTO_CIERRE_MS: u32 = 8_000;
 // Sin tarjetas, el proceso se cierra: en reposo no existe (0 MB, 0 % CPU).
 const INACTIVO_MS: u32 = 60 * 1000;
@@ -56,6 +65,7 @@ thread_local! {
 enum Zona {
     Cuerpo,
     Cerrar,
+    Boton(Boton),
 }
 
 struct Tarjeta {
@@ -67,6 +77,12 @@ struct Tarjeta {
     raiz: IDCompositionVisual2,
     contenido: IDCompositionVisual2,
     cerrar: IDCompositionVisual2,
+    /// false: la acción no se ve entera, la tarjeta solo tiene Rechazar.
+    permitir: bool,
+    /// Cuándo terminó de aparecer (ms del reloj de pendientes): los botones se arman un rato después.
+    aparecio_ms: u64,
+    /// Realce de Permitir y Rechazar, ya ubicados sobre cada botón; solo en tarjetas con botones.
+    realce_botones: Option<[IDCompositionVisual2; 2]>,
 }
 
 struct Popup {
@@ -82,6 +98,13 @@ struct Popup {
     siguiente_id: u32,
     ganchos: Vec<HWINEVENTHOOK>,
     visible: bool,
+}
+
+/// Contesta un pedido de permiso. Solo cuenta la primera respuesta: lo que llegue después no cambia nada.
+fn resolver(pedido: Option<Pedido>, decision: Decision) {
+    if let Some(p) = pedido {
+        PENDIENTES.resolver(p.id, decision);
+    }
 }
 
 fn px(p: &Popup, v: f32) -> f32 {
@@ -136,7 +159,13 @@ impl Popup {
     }
 
     fn mostrar(&mut self, aviso: Aviso, sonar: bool) {
+        // El aviso del Notification de un permiso que la tarjeta de PermissionRequest ya cubre: ni tarjeta ni toast.
+        let vivas: Vec<&Aviso> = self.tarjetas.iter().map(|t| &t.aviso).collect();
+        if notificacion_redundante(&aviso, &vivas) {
+            return;
+        }
         if chat_al_frente(&aviso) {
+            resolver(aviso.pedido, Decision::SinDecision); // ya lo estás viendo: sale el diálogo normal
             return;
         }
         // Sin interrupciones (pantalla completa, bloqueada, No molestar): solo la entrada del Centro, sin tarjeta ni sonido.
@@ -151,13 +180,16 @@ impl Popup {
                 }
             }
             enviar_toast(&aviso);
+            resolver(aviso.pedido, Decision::SinDecision); // nadie ve la tarjeta: no se espera
             return;
         }
         // Se dibuja antes de sacar la tarjeta vieja de la misma sesión: si el dibujo falla, la vieja queda.
+        let pedido = aviso.pedido;
         let t = match self.g.dibujar(&aviso, super::enfasis()).and_then(|d| self.armar_visuales(aviso, d)) {
             Ok(t) => t,
             Err(e) => {
                 super::registrar_error("dibujar tarjeta", e);
+                resolver(pedido, Decision::SinDecision);
                 return;
             }
         };
@@ -172,6 +204,7 @@ impl Popup {
             let _ = self.g.raiz.AddVisual(&t.raiz, true, None);
         }
         self.tarjetas.insert(0, t);
+        self.vigilar_pedido(id);
         while self.tarjetas.len() > MAX_VISIBLES {
             let i = self.tarjetas.iter().rposition(|t| !t.espera).unwrap_or(self.tarjetas.len() - 1);
             let id_sobra = self.tarjetas[i].id;
@@ -180,7 +213,7 @@ impl Popup {
         self.reubicar();
         // Entrada: desde afuera de la pantalla, con desaceleración larga.
         let nueva = &self.tarjetas[0];
-        self.mover_x(&nueva.raiz, TARJETA_X + SALIDA, TARJETA_X, 520, quintica_salida);
+        self.mover_x(&nueva.raiz, TARJETA_X + SALIDA, TARJETA_X, ENTRADA_MS as u32, quintica_salida);
         self.opacidad(&nueva.raiz, 0.0, 1.0, 260, quintica_salida);
         if !self.visible {
             unsafe {
@@ -220,8 +253,20 @@ impl Popup {
             cerrar.SetContent(&d.cerrar)?;
             cerrar.SetOffsetX2(-8.0 * s)?;
             cerrar.SetOffsetY2(-8.0 * s)?;
+            let mut realce_botones = None;
+            if let Some(superficies) = &d.realce_botones {
+                let y = botones::y_fila(d.alto);
+                let armar = |i: usize| -> windows::core::Result<IDCompositionVisual2> {
+                    let v = self.g.dcomp.CreateVisual()?;
+                    v.SetContent(&superficies[i])?;
+                    v.SetOffsetX2(Boton::AMBOS[i].x() * s)?;
+                    v.SetOffsetY2(y * s)?;
+                    Ok(v)
+                };
+                realce_botones = Some([armar(0)?, armar(1)?]);
+            }
             self.siguiente_id = (self.siguiente_id + 1) & 0xFFFF;
-            Ok(Tarjeta { id: self.siguiente_id, espera: aviso.estado != Estado::Termino, aviso, alto: d.alto, top: f32::NAN, raiz, contenido, cerrar })
+            Ok(Tarjeta { id: self.siguiente_id, espera: aviso.estado != Estado::Termino, aviso, alto: d.alto, top: f32::NAN, raiz, contenido, cerrar, permitir: d.permitir, aparecio_ms: ahora_ms() + ENTRADA_MS, realce_botones })
         }
     }
 
@@ -280,7 +325,9 @@ impl Popup {
     fn sacar(&mut self, id: u32) {
         if let Some(i) = self.tarjetas.iter().position(|t| t.id == id) {
             let t = self.tarjetas.remove(i);
+            resolver(t.aviso.pedido, Decision::SinDecision);
             self.sin_timer(T_AUTO + id as usize);
+            self.sin_timer(T_PEDIDO + id as usize);
             if self.hover.is_some_and(|(h, _)| h == id) {
                 self.hover = None;
             }
@@ -293,7 +340,9 @@ impl Popup {
     fn iniciar_salida(&mut self, id: u32, borrar_toast: bool) {
         let Some(i) = self.tarjetas.iter().position(|t| t.id == id) else { return };
         let t = self.tarjetas.remove(i);
+        resolver(t.aviso.pedido, Decision::SinDecision);
         self.sin_timer(T_AUTO + id as usize);
+        self.sin_timer(T_PEDIDO + id as usize);
         if self.hover.is_some_and(|(h, _)| h == id) {
             self.hover = None;
         }
@@ -365,7 +414,8 @@ impl Popup {
                     self.iniciar_salida(tarjeta, false);
                 }
             }
-            i if i >= T_QUITAR => self.terminar_salida((i - T_QUITAR) as u32),
+            i if (T_QUITAR..T_PEDIDO).contains(&i) => self.terminar_salida((i - T_QUITAR) as u32),
+            i if i >= T_PEDIDO => self.vigilar_pedido((i - T_PEDIDO) as u32),
             _ => {}
         }
     }
@@ -379,28 +429,40 @@ impl Popup {
                 }
             }
         }
-        self.tarjetas
-            .iter()
-            .find(|t| x >= TARJETA_X && x <= TARJETA_X + ANCHO && y >= t.top - 2.0 && y <= t.top + t.alto)
-            .map(|t| (t.id, Zona::Cuerpo))
+        let t = self.tarjetas.iter().find(|t| x >= TARJETA_X && x <= TARJETA_X + ANCHO && y >= t.top - 2.0 && y <= t.top + t.alto)?;
+        let boton = t.realce_botones.as_ref().and_then(|_| botones::boton_en(x - TARJETA_X, y - t.top, t.alto, t.permitir));
+        Some((t.id, boton.map_or(Zona::Cuerpo, Zona::Boton)))
     }
 
     fn poner_hover(&mut self, nuevo: Option<(u32, Zona)>) {
-        let (antes, despues) = (self.hover.map(|h| h.0), nuevo.map(|n| n.0));
+        let antes = self.hover;
         self.hover = nuevo;
-        if antes == despues {
+        if antes == nuevo {
             return;
         }
         let busca = |id: u32| self.tarjetas.iter().find(|t| t.id == id);
+        let (id_antes, id_despues) = (antes.map(|h| h.0), nuevo.map(|n| n.0));
+        let realce = |h: Option<(u32, Zona)>| match h {
+            Some((id, Zona::Boton(b))) => busca(id).and_then(|t| t.realce_botones.as_ref()).map(|r| &r[b as usize]),
+            _ => None,
+        };
         unsafe {
-            if let Some(t) = antes.and_then(busca) {
-                let _ = t.contenido.RemoveVisual(&t.cerrar);
-                self.mover_y(&t.contenido, -2.0, 0.0, 150, quintica_salida);
+            if let (Some(v), Some(t)) = (realce(antes), id_antes.and_then(busca)) {
+                let _ = t.contenido.RemoveVisual(v);
             }
-            if let Some(t) = despues.and_then(busca) {
-                // insertAbove=false sin referencia = encima de todos los hermanos (con true quedaría detrás).
-                let _ = t.contenido.AddVisual(&t.cerrar, false, None);
-                self.mover_y(&t.contenido, 0.0, -2.0, 150, quintica_salida);
+            if id_antes != id_despues {
+                if let Some(t) = id_antes.and_then(busca) {
+                    let _ = t.contenido.RemoveVisual(&t.cerrar);
+                    self.mover_y(&t.contenido, -2.0, 0.0, 150, quintica_salida);
+                }
+                if let Some(t) = id_despues.and_then(busca) {
+                    // insertAbove=false sin referencia = encima de todos los hermanos (con true quedaría detrás).
+                    let _ = t.contenido.AddVisual(&t.cerrar, false, None);
+                    self.mover_y(&t.contenido, 0.0, -2.0, 150, quintica_salida);
+                }
+            }
+            if let (Some(v), Some(t)) = (realce(nuevo), id_despues.and_then(busca)) {
+                let _ = t.contenido.AddVisual(v, false, None);
             }
         }
         self.commit();
@@ -420,14 +482,21 @@ impl Popup {
 
     fn clic(&mut self, x: f32, y: f32) {
         let Some((id, zona)) = self.zona_en(x, y) else { return };
-        if zona == Zona::Cuerpo {
-            if let Some(t) = self.tarjetas.iter().find(|t| t.id == id) {
+        // Un clic que cae en un botón recién aparecido no decide nada: pudo ir dirigido a la ventana de atrás.
+        if matches!(zona, Zona::Boton(_)) && self.tarjetas.iter().find(|t| t.id == id).is_some_and(|t| !botones::armado(ahora_ms(), t.aparecio_ms)) {
+            return;
+        }
+        match (zona, self.tarjetas.iter().find(|t| t.id == id)) {
+            // El botón contesta primero: al sacar la tarjeta, la salida ya no puede pisar la decisión.
+            (Zona::Boton(b), Some(t)) => resolver(t.aviso.pedido, b.decision()),
+            (Zona::Cuerpo, Some(t)) => {
                 let d = uri::Destino { cwd: t.aviso.cwd.clone(), sesion: t.aviso.sesion.clone(), chat: t.aviso.abrir_chat, origen: t.aviso.origen.clone() };
                 unsafe {
                     let _ = AllowSetForegroundWindow(ASFW_ANY);
                 }
                 std::thread::spawn(move || super::abrir::abrir(&d));
             }
+            _ => {}
         }
         self.iniciar_salida(id, true);
     }
@@ -436,6 +505,30 @@ impl Popup {
         let ids: Vec<u32> = self.tarjetas.iter().filter(|t| chat_al_frente(&t.aviso)).map(|t| t.id).collect();
         for id in ids {
             self.iniciar_salida(id, true);
+        }
+    }
+
+    /// Pone un temporizador al vencimiento del pedido de la tarjeta, sin depender de ningún hilo del pipe. Al sonar, si el
+    /// pedido venció (o ya no está pendiente) la tarjeta sale; si cambió su plazo (se enganchó el hook) se reprograma.
+    fn vigilar_pedido(&mut self, tarjeta: u32) {
+        let Some(pedido) = self.tarjetas.iter().find(|t| t.id == tarjeta).and_then(|t| t.aviso.pedido).filter(|p| p.botones) else {
+            self.sin_timer(T_PEDIDO + tarjeta as usize);
+            return;
+        };
+        match PENDIENTES.vigilar(pedido.id) {
+            EstadoPedido::Pendiente(vence) => {
+                let falta = vence.saturating_sub(ahora_ms()).clamp(1, u64::from(u32::MAX));
+                self.timer(T_PEDIDO + tarjeta as usize, falta as u32);
+            }
+            _ => self.iniciar_salida(tarjeta, false),
+        }
+    }
+
+    /// El hook dejó de esperar: la tarjeta ya no puede contestar nada, así que sale (el toast queda en el Centro).
+    fn pedido_vencido(&mut self, pedido: u64) {
+        let ids: Vec<u32> = self.tarjetas.iter().filter(|t| t.aviso.pedido.is_some_and(|p| p.id == pedido)).map(|t| t.id).collect();
+        for id in ids {
+            self.iniciar_salida(id, false);
         }
     }
 
@@ -508,14 +601,20 @@ unsafe extern "system" fn evento_foco(_: HWINEVENTHOOK, ev: u32, hwnd: HWND, obj
     }
 }
 
-fn con_popup(f: impl FnOnce(&mut Popup)) {
-    POPUP.with(|c| {
-        if let Ok(mut b) = c.try_borrow_mut() {
-            if let Some(p) = b.as_mut() {
-                f(p);
-            }
-        }
-    });
+/// Corre `f` con el popup. false si no pudo (en uso o ya no existe): `f` no corrió.
+fn con_popup(f: impl FnOnce(&mut Popup)) -> bool {
+    POPUP.with(|c| match c.try_borrow_mut() {
+        Ok(mut b) => b.as_mut().map(f).is_some(),
+        Err(_) => false,
+    })
+}
+
+/// Muestra el aviso. Si el popup no pudo recibirlo, no hay tarjeta que conteste: su pedido queda sin decisión y el hook no espera.
+fn mostrar_o_soltar(aviso: Aviso) {
+    let pedido = aviso.pedido;
+    if !con_popup(|p| p.mostrar(aviso, true)) {
+        resolver(pedido, Decision::SinDecision);
+    }
 }
 
 fn coords(p: &Popup, lp: LPARAM) -> (f32, f32) {
@@ -529,12 +628,15 @@ unsafe extern "system" fn proc_ventana(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
         match msg {
             WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
             WM_AVISO => {
-                let aviso = *Box::from_raw(lp.0 as *mut Aviso);
-                con_popup(|p| p.mostrar(aviso, true));
+                mostrar_o_soltar(*Box::from_raw(lp.0 as *mut Aviso));
                 return LRESULT(0);
             }
             WM_FOCO => {
                 con_popup(|p| p.revisar_foco());
+                return LRESULT(0);
+            }
+            WM_VENCIDO => {
+                con_popup(|p| p.pedido_vencido(wp.0 as u64));
                 return LRESULT(0);
             }
             WM_MOUSEMOVE => {
@@ -667,24 +769,43 @@ fn iniciar_y_atender(inicial: Option<Aviso>) -> windows::core::Result<()> {
         popup.region(None);
         POPUP.with(|c| *c.borrow_mut() = Some(popup));
 
+        // Se anota antes de abrir el pipe: ningún enganche puede llegar a un pedido que todavía no existe.
+        if let Some(p) = inicial.as_ref().and_then(|a| a.pedido.filter(|p| p.botones).map(|p| (p, a.sesion.as_str()))) {
+            PENDIENTES.registrar_inicial(p.0.id, p.1, p.0.plazo_ms(), ENGANCHE_MS);
+        }
         let destino = hwnd.0 as isize;
-        super::pipe::escuchar(move |datos| {
-            let Ok(aviso) = serde_json::from_slice::<Aviso>(&datos) else { return false };
-            let Ok(cerrando) = CERRANDO.lock() else { return false };
-            if *cerrando {
-                return false;
-            }
-            let caja = Box::into_raw(Box::new(aviso));
-            let ok = PostMessageW(HWND(destino as _), WM_AVISO, WPARAM(0), LPARAM(caja as isize)).is_ok();
-            if !ok {
+        super::pipe::escuchar(
+            move |datos| {
+                let Some(mensaje) = leer_mensaje(&datos) else { return Recepcion::Rechazada };
+                let Ok(cerrando) = CERRANDO.lock() else { return Recepcion::Rechazada };
+                if *cerrando {
+                    return Recepcion::Rechazada;
+                }
+                let aviso = match mensaje {
+                    Mensaje::Espera(id) => return Recepcion::AceptadaYEsperar(id),
+                    Mensaje::Aviso(aviso) => aviso,
+                };
+                // Se anota antes de encolar: la tarjeta no puede resolver un pedido que todavía no existe.
+                let pedido = aviso.pedido.filter(|p| p.botones);
+                if let Some(p) = pedido {
+                    PENDIENTES.registrar(p.id, &aviso.sesion, p.plazo_ms());
+                }
+                let caja = Box::into_raw(aviso);
+                if PostMessageW(HWND(destino as _), WM_AVISO, WPARAM(0), LPARAM(caja as isize)).is_ok() {
+                    return pedido.map_or(Recepcion::Aceptada, |p| Recepcion::AceptadaYEsperar(p.id));
+                }
                 drop(Box::from_raw(caja));
+                resolver(pedido, Decision::SinDecision);
                 super::registrar_error("pipe", "no se pudo encolar el aviso en la ventana");
-            }
-            ok
-        });
+                Recepcion::Rechazada
+            },
+            move |pedido| {
+                let _ = PostMessageW(HWND(destino as _), WM_VENCIDO, WPARAM(pedido as usize), LPARAM(0));
+            },
+        );
         SetTimer(hwnd, T_INACTIVO, INACTIVO_MS, None);
         if let Some(aviso) = inicial {
-            con_popup(|p| p.mostrar(aviso, true));
+            mostrar_o_soltar(aviso);
         }
 
         let mut msg = MSG::default();
@@ -692,6 +813,8 @@ fn iniciar_y_atender(inicial: Option<Aviso>) -> windows::core::Result<()> {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        // Cierre: ningún hook se queda esperando una tarjeta que ya no existe.
+        PENDIENTES.resolver_todo(Decision::SinDecision);
         Ok(())
     }
 }
