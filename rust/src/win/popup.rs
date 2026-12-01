@@ -7,8 +7,10 @@ use crate::animacion::{cubica_entrada, quintica_salida};
 use crate::aviso::{Aviso, Estado};
 use crate::arranque::{Arranque, arrancar};
 use crate::botones::{self, Boton};
+use crate::cola::{self, Clase, Cola, Entrada};
 use crate::origen::Origen;
 use crate::pendientes::{Estado as EstadoPedido, PENDIENTES, ahora_ms};
+use crate::preferencias;
 use crate::permiso::{Decision, Mensaje, Pedido, leer_mensaje, notificacion_redundante};
 use crate::{foco, pila, uri};
 use std::cell::{Cell, RefCell};
@@ -49,7 +51,9 @@ const T_PEDIDO: usize = 0x3_0000;
 /// Un pedido nacido con el popup espera este rato a que su hook se enganche; si no, la tarjeta sale.
 const ENGANCHE_MS: u64 = 10_000;
 const AUTO_CIERRE_MS: u32 = 8_000;
-// Sin tarjetas, el proceso se cierra: en reposo no existe (0 MB, 0 % CPU).
+/// Cuántos destinos muertos se descartan por pulsación del atajo antes de rendirse hasta la próxima.
+const INTENTOS_ATAJO: usize = 8;
+// Sin tarjetas ni chats en la cola, el proceso se cierra: en reposo no existe (0 MB, 0 % CPU).
 const INACTIVO_MS: u32 = 60 * 1000;
 
 static VENTANA: AtomicIsize = AtomicIsize::new(0);
@@ -98,6 +102,8 @@ struct Popup {
     siguiente_id: u32,
     ganchos: Vec<HWINEVENTHOOK>,
     visible: bool,
+    /// Chats que esperan por vos (el atajo global te lleva al próximo). Mantiene vivo al popup.
+    cola: Cola,
 }
 
 /// Contesta un pedido de permiso. Solo cuenta la primera respuesta: lo que llegue después no cambia nada.
@@ -158,16 +164,25 @@ impl Popup {
         }
     }
 
+    /// Muestra el aviso y deja el hook de foco como corresponde (la cola pudo cambiar aunque no haya tarjeta).
     fn mostrar(&mut self, aviso: Aviso, sonar: bool) {
+        self.mostrar_aviso(aviso, sonar);
+        self.sincronizar_foco();
+    }
+
+    fn mostrar_aviso(&mut self, aviso: Aviso, sonar: bool) {
         // El aviso del Notification de un permiso que la tarjeta de PermissionRequest ya cubre: ni tarjeta ni toast.
         let vivas: Vec<&Aviso> = self.tarjetas.iter().map(|t| &t.aviso).collect();
         if notificacion_redundante(&aviso, &vivas) {
             return;
         }
         if chat_al_frente(&aviso) {
-            resolver(aviso.pedido, Decision::SinDecision); // ya lo estás viendo: sale el diálogo normal
+            self.cola.quitar(&clave_de(&aviso)); // ya lo estás viendo: no queda nada por ver
+            resolver(aviso.pedido, Decision::SinDecision); // sale el diálogo normal
             return;
         }
+        // Lo que no viste queda en la cola aunque la tarjeta no aparezca (pantalla completa, No molestar).
+        self.cola.agregar(entrada_de(&aviso, ahora_ms()));
         // Sin interrupciones (pantalla completa, bloqueada, No molestar): solo la entrada del Centro, sin tarjeta ni sonido.
         // No se toca el timer de inactividad: si no hay nada más, el popup se cierra solo.
         if !crate::no_molestar::mostrar_tarjeta(super::no_molestar::estado_usuario(), super::no_molestar::perfil_no_molestar()) {
@@ -375,7 +390,7 @@ impl Popup {
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
             }
             self.visible = false;
-            self.desenganchar_foco();
+            self.sincronizar_foco();
             self.timer(T_INACTIVO, INACTIVO_MS);
         }
     }
@@ -383,8 +398,10 @@ impl Popup {
     /// Cierre por inactividad, sin perder avisos: con el candado tomado, si ya hay un aviso en la cola se queda;
     /// si no, marca CERRANDO (el pipe deja de confirmar) y recién entonces destruye la ventana.
     fn cerrar_si_inactivo(&mut self) {
-        if !self.tarjetas.is_empty() || !self.saliendo.is_empty() {
-            return;
+        self.quitar_vistos(); // cubre un evento de foco que se haya perdido
+        self.sincronizar_foco();
+        if !self.cola.puede_cerrarse(ahora_ms(), self.tarjetas.len(), self.saliendo.len()) {
+            return; // tarjetas a la vista o chats esperando: el atajo tiene que seguir andando
         }
         let Ok(mut cerrando) = CERRANDO.lock() else { return };
         let mut msg = MSG::default();
@@ -488,24 +505,47 @@ impl Popup {
         }
         match (zona, self.tarjetas.iter().find(|t| t.id == id)) {
             // El botón contesta primero: al sacar la tarjeta, la salida ya no puede pisar la decisión.
-            (Zona::Boton(b), Some(t)) => resolver(t.aviso.pedido, b.decision()),
+            (Zona::Boton(b), Some(t)) => {
+                resolver(t.aviso.pedido, b.decision());
+                self.cola.quitar(&clave_de(&t.aviso)); // decidido: ya no espera por vos
+            }
             (Zona::Cuerpo, Some(t)) => {
-                let d = uri::Destino { cwd: t.aviso.cwd.clone(), sesion: t.aviso.sesion.clone(), chat: t.aviso.abrir_chat, origen: t.aviso.origen.clone() };
-                unsafe {
-                    let _ = AllowSetForegroundWindow(ASFW_ANY);
-                }
-                std::thread::spawn(move || super::abrir::abrir(&d));
+                self.cola.quitar(&clave_de(&t.aviso));
+                ir_al_chat(destino_de(&t.aviso));
             }
             _ => {}
         }
         self.iniciar_salida(id, true);
+        self.sincronizar_foco();
+    }
+
+    /// El atajo: lleva al próximo chat de la cola. Si su ventana ya no existe se descarta y se prueba el siguiente.
+    fn ir_al_siguiente(&mut self) {
+        self.quitar_vistos(); // los que ya tenés al frente no cuentan: el atajo no te lleva a donde ya estás
+        let Some(e) = self.cola.tomar(ahora_ms(), &super::abrir::destino_vivo, INTENTOS_ATAJO) else {
+            self.sincronizar_foco();
+            return;
+        };
+        let tarjetas: Vec<u32> = self.tarjetas.iter().filter(|t| clave_de(&t.aviso) == e.clave).map(|t| t.id).collect();
+        for id in tarjetas {
+            self.iniciar_salida(id, true);
+        }
+        ir_al_chat(e.destino);
+        self.sincronizar_foco();
+    }
+
+    /// Los chats de la cola que ya tenés al frente dejan de esperar, tengan tarjeta o no.
+    fn quitar_vistos(&mut self) {
+        self.cola.quitar_vistos(&|e| chat_al_frente_de(&e.destino.origen, &e.proyecto, &e.worktree));
     }
 
     fn revisar_foco(&mut self) {
+        self.quitar_vistos();
         let ids: Vec<u32> = self.tarjetas.iter().filter(|t| chat_al_frente(&t.aviso)).map(|t| t.id).collect();
         for id in ids {
             self.iniciar_salida(id, true);
         }
+        self.sincronizar_foco();
     }
 
     /// Pone un temporizador al vencimiento del pedido de la tarjeta, sin depender de ningún hilo del pipe. Al sonar, si el
@@ -532,7 +572,19 @@ impl Popup {
         }
     }
 
+    /// El hook de foco vive mientras haya una tarjeta a la vista o un chat en la cola.
+    fn sincronizar_foco(&mut self) {
+        if cola::debe_enganchar_foco(self.visible, self.cola.vacia()) {
+            self.enganchar_foco();
+        } else {
+            self.desenganchar_foco();
+        }
+    }
+
     fn enganchar_foco(&mut self) {
+        if !self.ganchos.is_empty() {
+            return;
+        }
         unsafe {
             for ev in [EVENT_SYSTEM_FOREGROUND, EVENT_OBJECT_NAMECHANGE] {
                 let h = SetWinEventHook(ev, ev, None, Some(evento_foco), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
@@ -560,11 +612,36 @@ fn enviar_toast(a: &Aviso) {
 /// ¿Ya estás mirando ese chat? VS Code: la ventana del proyecto al frente. Terminal: esa ventana con la pestaña
 /// del chat activa (con otra pestaña delante, el aviso igual aparece).
 fn chat_al_frente(aviso: &Aviso) -> bool {
-    match &aviso.origen {
-        Origen::Vscode => vscode_del_proyecto_al_frente(&aviso.proyecto) || (!aviso.worktree.is_empty() && vscode_del_proyecto_al_frente(&aviso.worktree)),
+    chat_al_frente_de(&aviso.origen, &aviso.proyecto, &aviso.worktree)
+}
+
+fn chat_al_frente_de(origen: &Origen, proyecto: &str, worktree: &str) -> bool {
+    match origen {
+        Origen::Vscode => vscode_del_proyecto_al_frente(proyecto) || (!worktree.is_empty() && vscode_del_proyecto_al_frente(worktree)),
         Origen::Ventana { hwnd, titulo } => super::ventana::esta_al_frente(*hwnd, titulo),
         Origen::Ninguno => false,
     }
+}
+
+fn clave_de(a: &Aviso) -> String {
+    cola::clave(&a.sesion, &a.cwd)
+}
+
+fn destino_de(a: &Aviso) -> uri::Destino {
+    uri::Destino { cwd: a.cwd.clone(), sesion: a.sesion.clone(), chat: a.abrir_chat, origen: a.origen.clone() }
+}
+
+fn entrada_de(a: &Aviso, ahora_ms: u64) -> Entrada {
+    let clase = if a.estado == Estado::Termino { Clase::Termino } else { Clase::Espera };
+    Entrada { clave: clave_de(a), clase, desde_ms: ahora_ms, destino: destino_de(a), proyecto: a.proyecto.clone(), worktree: a.worktree.clone() }
+}
+
+/// Lleva a la persona al chat, fuera del hilo de mensajes (abrir puede esperar a VS Code).
+fn ir_al_chat(d: uri::Destino) {
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
+    std::thread::spawn(move || super::abrir::abrir(&d));
 }
 
 fn vscode_del_proyecto_al_frente(proyecto: &str) -> bool {
@@ -635,6 +712,10 @@ unsafe extern "system" fn proc_ventana(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
                 con_popup(|p| p.revisar_foco());
                 return LRESULT(0);
             }
+            WM_HOTKEY if wp.0 as i32 == super::atajo::ID_ATAJO => {
+                con_popup(|p| p.ir_al_siguiente());
+                return LRESULT(0);
+            }
             WM_VENCIDO => {
                 con_popup(|p| p.pedido_vencido(wp.0 as u64));
                 return LRESULT(0);
@@ -671,6 +752,7 @@ unsafe extern "system" fn proc_ventana(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
                 return LRESULT(0);
             }
             WM_DESTROY => {
+                super::atajo::liberar(hwnd);
                 PostQuitMessage(0);
                 return LRESULT(0);
             }
@@ -751,6 +833,7 @@ fn iniciar_y_atender(inicial: Option<Aviso>) -> windows::core::Result<()> {
         let margen = (4.0 * escala) as i32;
         let _ = SetWindowPos(hwnd, HWND_TOPMOST, area.right - ancho_px - margen, area.bottom - alto_px - margen, ancho_px, alto_px, SWP_NOACTIVATE);
 
+        let prefs = preferencias::cargar(&|| std::fs::read_to_string(super::ruta_preferencias()?).ok());
         let g = Grafica::nueva(hwnd, escala)?;
         let popup = Popup {
             hwnd,
@@ -765,6 +848,7 @@ fn iniciar_y_atender(inicial: Option<Aviso>) -> windows::core::Result<()> {
             siguiente_id: 0,
             ganchos: vec![],
             visible: false,
+            cola: Cola::nueva(prefs.cola_termino_minutos * 60_000),
         };
         popup.region(None);
         POPUP.with(|c| *c.borrow_mut() = Some(popup));
@@ -804,6 +888,7 @@ fn iniciar_y_atender(inicial: Option<Aviso>) -> windows::core::Result<()> {
             },
         );
         SetTimer(hwnd, T_INACTIVO, INACTIVO_MS, None);
+        super::atajo::registrar(hwnd, &prefs.atajo);
         if let Some(aviso) = inicial {
             mostrar_o_soltar(aviso);
         }

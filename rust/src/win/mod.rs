@@ -1,6 +1,7 @@
 //! Piezas que hablan con Windows. La lógica que decide vive fuera (con tests); acá solo hay llamadas al sistema.
 
 pub mod abrir;
+pub mod atajo;
 pub mod dibujo;
 pub mod instalar;
 pub mod no_molestar;

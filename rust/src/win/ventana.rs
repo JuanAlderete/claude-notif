@@ -17,6 +17,10 @@ fn hwnd(v: i64) -> HWND {
     HWND(v as isize as _)
 }
 
+pub fn existe(h: i64) -> bool {
+    unsafe { IsWindow(hwnd(h)).as_bool() }
+}
+
 pub fn titulo(h: i64) -> String {
     let mut buf = [0u16; 512];
     let n = unsafe { GetWindowTextW(hwnd(h), &mut buf) };

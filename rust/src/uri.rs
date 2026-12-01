@@ -3,7 +3,7 @@
 
 use crate::origen::Origen;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Destino {
     pub cwd: String,
     pub sesion: String,
