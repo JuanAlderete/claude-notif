@@ -540,6 +540,7 @@ segunda" });
             archivos: None,
             pedido: Some(Pedido { id: 5, botones: true, completa: true, espera_segundos: 300 }),
             desde_notificacion: false,
+            herramienta: "Bash".into(),
         };
         let json = serde_json::to_vec(&aviso).unwrap();
         assert_eq!(leer_mensaje(&json), Some(Mensaje::Aviso(Box::new(aviso))));

@@ -7,10 +7,11 @@ use crate::animacion::{cubica_entrada, quintica_salida};
 use crate::aviso::{Aviso, Estado};
 use crate::arranque::{Arranque, arrancar};
 use crate::botones::{self, Boton};
+use crate::celular::{self, Destino, Push};
 use crate::cola::{self, Clase, Cola, Entrada};
 use crate::origen::Origen;
 use crate::pendientes::{Estado as EstadoPedido, PENDIENTES, ahora_ms};
-use crate::preferencias;
+use crate::preferencias::{self, Preferencias};
 use crate::permiso::{Decision, Mensaje, Pedido, leer_mensaje, notificacion_redundante};
 use crate::{foco, pila, uri};
 use std::cell::{Cell, RefCell};
@@ -45,12 +46,15 @@ const WM_FOCO: u32 = WM_APP + 2;
 const WM_VENCIDO: u32 = WM_APP + 3;
 const T_REGION: usize = 1;
 const T_INACTIVO: usize = 2;
+const T_CELULAR: usize = 3;
 const T_AUTO: usize = 0x1_0000;
 const T_QUITAR: usize = 0x2_0000;
 const T_PEDIDO: usize = 0x3_0000;
 /// Un pedido nacido con el popup espera este rato a que su hook se enganche; si no, la tarjeta sale.
 const ENGANCHE_MS: u64 = 10_000;
 const AUTO_CIERRE_MS: u32 = 8_000;
+/// Cada cuánto se mira si alguna espera sin atender ya merece el aviso al celular (solo mientras haya esperas).
+const CELULAR_MS: u32 = 30_000;
 /// Cuántos destinos muertos se descartan por pulsación del atajo antes de rendirse hasta la próxima.
 const INTENTOS_ATAJO: usize = 8;
 // Sin tarjetas ni chats en la cola, el proceso se cierra: en reposo no existe (0 MB, 0 % CPU).
@@ -104,6 +108,10 @@ struct Popup {
     visible: bool,
     /// Chats que esperan por vos (el atajo global te lleva al próximo). Mantiene vivo al popup.
     cola: Cola,
+    /// Aviso al celular: a dónde mandarlo (None: apagado) y los umbrales de ausencia.
+    celular: Option<Destino>,
+    prefs: Preferencias,
+    celular_activo: bool,
 }
 
 /// Contesta un pedido de permiso. Solo cuenta la primera respuesta: lo que llegue después no cambia nada.
@@ -183,6 +191,7 @@ impl Popup {
         }
         // Lo que no viste queda en la cola aunque la tarjeta no aparezca (pantalla completa, No molestar).
         self.cola.agregar(entrada_de(&aviso, ahora_ms()));
+        self.programar_celular();
         // Sin interrupciones (pantalla completa, bloqueada, No molestar): solo la entrada del Centro, sin tarjeta ni sonido.
         // No se toca el timer de inactividad: si no hay nada más, el popup se cierra solo.
         if !crate::no_molestar::mostrar_tarjeta(super::no_molestar::estado_usuario(), super::no_molestar::perfil_no_molestar()) {
@@ -423,6 +432,7 @@ impl Popup {
                 self.asentar();
             }
             T_INACTIVO => self.cerrar_si_inactivo(),
+            T_CELULAR => self.revisar_celular(),
             i if (T_AUTO..T_QUITAR).contains(&i) => {
                 let tarjeta = (i - T_AUTO) as u32;
                 if self.hover.is_some_and(|(h, _)| h == tarjeta) {
@@ -517,6 +527,33 @@ impl Popup {
         }
         self.iniciar_salida(id, true);
         self.sincronizar_foco();
+    }
+
+    /// Arranca el reloj del aviso al celular si hace falta: solo existe mientras haya esperas y un destino.
+    fn programar_celular(&mut self) {
+        if self.celular.is_some() && !self.celular_activo && self.cola.hay_esperas() {
+            self.celular_activo = true;
+            self.timer(T_CELULAR, CELULAR_MS);
+        }
+    }
+
+    /// Cada tic: las esperas que siguen sin atender y con vos ausente mandan su aviso (una vez), fuera de este hilo.
+    fn revisar_celular(&mut self) {
+        self.quitar_vistos();
+        self.cola.purgar(ahora_ms());
+        let Some(destino) = self.celular.clone().filter(|_| self.cola.hay_esperas()) else {
+            self.celular_activo = false;
+            self.sin_timer(T_CELULAR);
+            return;
+        };
+        let (ahora, presencia, prefs) = (ahora_ms(), super::presencia::leer(), &self.prefs);
+        let listas = self.cola.esperas_a_empujar(&|e| e.espera.as_ref().is_some_and(|x| celular::debe_empujar(e.desde_ms, x, ahora, presencia, prefs)));
+        for e in listas {
+            if let Some(espera) = &e.espera {
+                let (destino, mensaje) = (destino.clone(), celular::mensaje(&e.proyecto, espera));
+                std::thread::spawn(move || enviar_celular(&destino, &mensaje));
+            }
+        }
     }
 
     /// El atajo: lleva al próximo chat de la cola. Si su ventana ya no existe se descarta y se prueba el siguiente.
@@ -633,7 +670,34 @@ fn destino_de(a: &Aviso) -> uri::Destino {
 
 fn entrada_de(a: &Aviso, ahora_ms: u64) -> Entrada {
     let clase = if a.estado == Estado::Termino { Clase::Termino } else { Clase::Espera };
-    Entrada { clave: clave_de(a), clase, desde_ms: ahora_ms, destino: destino_de(a), proyecto: a.proyecto.clone(), worktree: a.worktree.clone() }
+    Entrada { clave: clave_de(a), clase, desde_ms: ahora_ms, destino: destino_de(a), proyecto: a.proyecto.clone(), worktree: a.worktree.clone(), espera: crate::celular::espera_de(a) }
+}
+
+/// Destino del aviso al celular según los ajustes y `~/.claude/ntfy-topico.txt`. Sin tópico queda apagado en silencio;
+/// un tópico o servidor inválido deja una línea en errores.log (sin el tópico) y lo apaga.
+fn configurar_celular(prefs: &Preferencias) -> Option<Destino> {
+    let archivo = if prefs.ntfy_topico.is_none() {
+        std::env::var_os("USERPROFILE").and_then(|u| std::fs::read_to_string(std::path::Path::new(&u).join(".claude").join("ntfy-topico.txt")).ok())
+    } else {
+        None
+    };
+    match celular::configurar(prefs, archivo.as_deref()) {
+        celular::Configuracion::Activa(d) => Some(d),
+        celular::Configuracion::Apagada => None,
+        celular::Configuracion::Invalida(motivo) => {
+            super::registrar_error("celular", motivo);
+            None
+        }
+    }
+}
+
+/// Manda el aviso (en su hilo). Un fallo o un HTTP que no sea 2xx deja una línea en errores.log; no se reintenta.
+fn enviar_celular(destino: &Destino, mensaje: &Push) {
+    match super::red::publicar(destino, mensaje) {
+        Ok(codigo) if celular::http_ok(codigo) => {}
+        Ok(codigo) => super::registrar_error("celular", format!("el servidor respondió HTTP {codigo}")),
+        Err(e) => super::registrar_error("celular", e),
+    }
 }
 
 /// Lleva a la persona al chat, fuera del hilo de mensajes (abrir puede esperar a VS Code).
@@ -849,6 +913,9 @@ fn iniciar_y_atender(inicial: Option<Aviso>) -> windows::core::Result<()> {
             ganchos: vec![],
             visible: false,
             cola: Cola::nueva(prefs.cola_termino_minutos * 60_000),
+            celular: configurar_celular(&prefs),
+            prefs: prefs.clone(),
+            celular_activo: false,
         };
         popup.region(None);
         POPUP.with(|c| *c.borrow_mut() = Some(popup));

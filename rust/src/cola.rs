@@ -1,6 +1,7 @@
 //! Cola de chats que esperan por vos: la lógica pura (el reloj entra de afuera, en ms). Una entrada por sesión.
 //! "El próximo" es el chat que espera una respuesta más viejo; sin ninguno, el "Terminó" sin ver más viejo.
 
+use crate::celular::Espera;
 use crate::origen::Origen;
 use crate::uri::Destino;
 
@@ -21,6 +22,8 @@ pub struct Entrada {
     /// Lo que hace falta para saber si ya estás mirando ese chat.
     pub proyecto: String,
     pub worktree: String,
+    /// Lo que el aviso al celular necesita; solo en las esperas (permiso o pregunta).
+    pub espera: Option<Espera>,
 }
 
 /// Quién identifica a un chat: su sesión, o su carpeta si el aviso vino sin sesión.
@@ -94,6 +97,26 @@ impl Cola {
         mejor(Clase::Espera).or_else(|| mejor(Clase::Termino))
     }
 
+    /// Las esperas que `quiere` acepta y que todavía no se empujaron; las deja marcadas para no repetir. Una espera nueva
+    /// de la misma sesión reemplaza a la vieja y vuelve a poder empujarse (es otra espera).
+    pub fn esperas_a_empujar(&mut self, quiere: &dyn Fn(&Entrada) -> bool) -> Vec<Entrada> {
+        let mut elegidas = vec![];
+        for e in &mut self.entradas {
+            if e.clase == Clase::Espera && e.espera.as_ref().is_some_and(|x| !x.empujada) && quiere(e) {
+                if let Some(x) = e.espera.as_mut() {
+                    x.empujada = true;
+                }
+                elegidas.push(e.clone());
+            }
+        }
+        elegidas
+    }
+
+    /// ¿Queda alguna espera (permiso o pregunta) en la cola?
+    pub fn hay_esperas(&self) -> bool {
+        self.entradas.iter().any(|e| e.clase == Clase::Espera)
+    }
+
     /// Saca los chats que `visto` dice que ya tenés al frente. Devuelve cuántos.
     pub fn quitar_vistos(&mut self, visto: &dyn Fn(&Entrada) -> bool) -> usize {
         let antes = self.entradas.len();
@@ -129,6 +152,7 @@ impl Cola {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::celular::Tipo;
 
     const MIN: u64 = 60_000;
 
@@ -137,7 +161,8 @@ mod tests {
     }
 
     fn entrada(sesion: &str, clase: Clase, desde_ms: u64) -> Entrada {
-        Entrada { clave: sesion.into(), clase, desde_ms, destino: destino(1), proyecto: "p".into(), worktree: String::new() }
+        let espera = (clase == Clase::Espera).then(|| Espera { tipo: Tipo::Permiso, herramienta: "Bash".into(), empujada: false });
+        Entrada { clave: sesion.into(), clase, desde_ms, destino: destino(1), proyecto: "p".into(), worktree: String::new(), espera }
     }
 
     fn claves(c: &Cola) -> Vec<&str> {
@@ -395,5 +420,68 @@ mod tests {
         assert_eq!(c.tomar(5, &todos, 8).map(|e| e.clave), Some("a".into()));
         assert_eq!(c.tomar(5, &todos, 8).map(|e| e.clave), Some("b".into()));
         assert_eq!(c.tomar(5, &todos, 8), None);
+    }
+
+    fn todas(_: &Entrada) -> bool {
+        true
+    }
+
+    #[test]
+    fn empuja_cada_espera_una_sola_vez() {
+        let mut c = Cola::nueva(30 * MIN);
+        c.agregar(entrada("a", Clase::Espera, 0));
+        let primera = c.esperas_a_empujar(&todas);
+        assert_eq!(primera.iter().map(|e| e.clave.as_str()).collect::<Vec<_>>(), ["a"]);
+        assert!(c.esperas_a_empujar(&todas).is_empty());
+        assert!(c.entradas()[0].espera.as_ref().is_some_and(|e| e.empujada));
+    }
+
+    #[test]
+    fn solo_empuja_las_que_el_criterio_acepta_y_las_demas_quedan_para_despues() {
+        let mut c = Cola::nueva(30 * MIN);
+        c.agregar(entrada("vieja", Clase::Espera, 0));
+        c.agregar(entrada("nueva", Clase::Espera, 100));
+        assert_eq!(c.esperas_a_empujar(&|e| e.desde_ms < 50).len(), 1);
+        let despues = c.esperas_a_empujar(&todas);
+        assert_eq!(despues.iter().map(|e| e.clave.as_str()).collect::<Vec<_>>(), ["nueva"]);
+    }
+
+    #[test]
+    fn el_termino_nunca_se_empuja_ni_cuenta_como_espera() {
+        let mut c = Cola::nueva(30 * MIN);
+        c.agregar(entrada("t", Clase::Termino, 0));
+        assert!(c.esperas_a_empujar(&todas).is_empty());
+        assert!(!c.hay_esperas());
+        c.agregar(entrada("e", Clase::Espera, 0));
+        assert!(c.hay_esperas());
+    }
+
+    #[test]
+    fn una_espera_resuelta_o_vencida_no_se_empuja() {
+        let mut c = Cola::nueva(30 * MIN);
+        c.agregar(entrada("a", Clase::Espera, 0));
+        c.quitar("a");
+        assert!(c.esperas_a_empujar(&todas).is_empty());
+        assert!(!c.hay_esperas());
+        c.agregar(entrada("b", Clase::Espera, 0));
+        c.purgar(ESPERA_MAXIMA_MS);
+        assert!(c.esperas_a_empujar(&todas).is_empty());
+    }
+
+    #[test]
+    fn un_aviso_nuevo_de_la_misma_sesion_es_otra_espera_y_se_puede_empujar_de_nuevo() {
+        let mut c = Cola::nueva(30 * MIN);
+        c.agregar(entrada("a", Clase::Espera, 0));
+        assert_eq!(c.esperas_a_empujar(&todas).len(), 1);
+        c.agregar(entrada("a", Clase::Espera, 500));
+        let otra = c.esperas_a_empujar(&todas);
+        assert_eq!((otra.len(), otra[0].desde_ms), (1, 500));
+    }
+
+    #[test]
+    fn sin_esperas_no_hay_nada_que_empujar() {
+        let mut c = Cola::nueva(30 * MIN);
+        assert!(c.esperas_a_empujar(&todas).is_empty());
+        assert!(!c.hay_esperas());
     }
 }
