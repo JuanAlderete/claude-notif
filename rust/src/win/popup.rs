@@ -203,20 +203,23 @@ impl Popup {
         if notificacion_redundante(&aviso, &vivas) {
             return;
         }
+        // Las esperas anotadas que ya atendiste salen antes de decidir si esta se funde con alguna.
+        self.quitar_vistos(false);
+        let inactivo = super::presencia::inactivo_ms();
         if chat_al_frente(&aviso) {
-            // Sin tarjeta: ya lo tenés delante. Pero una espera queda anotada: si te alejás sin tocar nada, el chat sigue
-            // bloqueado y el celular tiene que enterarse (la cola la saca en cuanto vuelvas a tocar algo).
-            if aviso.estado == Estado::Termino {
-                self.cola.quitar(&clave_de(&aviso)); // ya lo estás viendo: no queda nada por ver
-            } else {
-                self.cola.agregar(entrada_de(&aviso, ahora_ms()));
+            // Sin tarjeta: ya lo tenés delante. Una espera queda anotada solo si estás quieto y hay celular: si te alejás
+            // sin tocar nada el chat sigue bloqueado y el celular tiene que enterarse. Activo, ya la estás viendo.
+            if aviso.estado != Estado::Termino && cola::encolar_en_frente(inactivo, self.celular.is_some()) {
+                self.cola.agregar_con_presencia(entrada_de(&aviso, ahora_ms()), inactivo);
                 self.programar_celular();
+            } else {
+                self.cola.quitar(&clave_de(&aviso)); // ya lo estás viendo: no queda nada por ver
             }
             resolver(aviso.pedido, Decision::SinDecision); // sale el diálogo normal
             return;
         }
         // Lo que no viste queda en la cola aunque la tarjeta no aparezca (pantalla completa, No molestar).
-        self.cola.agregar(entrada_de(&aviso, ahora_ms()));
+        self.cola.agregar_con_presencia(entrada_de(&aviso, ahora_ms()), inactivo);
         self.programar_celular();
         // Sin interrupciones (pantalla completa, bloqueada, No molestar): solo la entrada del Centro, sin tarjeta ni sonido.
         // No se toca el timer de inactividad: si no hay nada más, el popup se cierra solo.
@@ -936,6 +939,7 @@ fn iniciar_y_atender(inicial: Option<Aviso>) -> windows::core::Result<()> {
 
         let prefs = preferencias::cargar(&|| std::fs::read_to_string(super::ruta_preferencias()?).ok());
         let g = Grafica::nueva(hwnd, escala)?;
+        let celular = configurar_celular(&prefs);
         let popup = Popup {
             hwnd,
             g,
@@ -949,8 +953,8 @@ fn iniciar_y_atender(inicial: Option<Aviso>) -> windows::core::Result<()> {
             siguiente_id: 0,
             ganchos: vec![],
             visible: false,
-            cola: Cola::nueva(prefs.cola_termino_minutos * 60_000),
-            celular: configurar_celular(&prefs),
+            cola: Cola::nueva(prefs.cola_termino_minutos * 60_000).con_push(celular.is_some()),
+            celular,
             prefs: prefs.clone(),
             celular_activo: false,
         };

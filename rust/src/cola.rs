@@ -47,23 +47,62 @@ pub fn atendida(en_frente: bool, inactivo_ms: Option<u64>, desde_ms: u64, ahora_
     en_frente && inactivo_ms.is_none_or(|inactivo| inactivo < ahora_ms.saturating_sub(desde_ms))
 }
 
+/// Cuánto sin tocar nada hace que ya no estás "activo": con el chat al frente y hasta este rato de input, la espera
+/// cuenta como atendida en el acto.
+pub const ACTIVO_MS: u64 = 60_000;
+
+/// Llega una espera de un chat que ya tenés al frente: ¿se anota para el celular? Solo con el aviso configurado y vos
+/// quieto (`ACTIVO_MS` o más sin input). Activo, o sin poder medirlo, ya la estás viendo.
+pub fn encolar_en_frente(inactivo_ms: Option<u64>, push_activo: bool) -> bool {
+    push_activo && inactivo_ms.is_some_and(|i| i >= ACTIVO_MS)
+}
+
+/// ¿Es la misma espera que la anotada? Sí mientras no hayas tocado nada desde que empezó (el permiso y su notificación,
+/// un recordatorio). Con input posterior ya la contestaste: lo nuevo es otra espera. Sin poder medir, se asume la misma.
+pub fn misma_espera(inactivo_ms: Option<u64>, desde_ms: u64, ahora_ms: u64) -> bool {
+    inactivo_ms.is_none_or(|i| i >= ahora_ms.saturating_sub(desde_ms))
+}
+
+/// ¿Entra a la cola? El "Terminó" solo si se puede enfocar. Una espera sin origen solo sirve para el celular: entra
+/// únicamente con el aviso configurado.
+pub fn entra_en_cola(clase: Clase, origen: &Origen, push_activo: bool) -> bool {
+    *origen != Origen::Ninguno || (clase == Clase::Espera && push_activo)
+}
+
 pub struct Cola {
     entradas: Vec<Entrada>,
     vigencia_termino_ms: u64,
+    push_activo: bool,
 }
 
 impl Cola {
     pub fn nueva(vigencia_termino_ms: u64) -> Self {
-        Cola { entradas: vec![], vigencia_termino_ms }
+        Cola { entradas: vec![], vigencia_termino_ms, push_activo: true }
+    }
+
+    /// Dice si el aviso al celular está configurado (por defecto sí). Sin él, las esperas que solo servirían para el
+    /// celular no se anotan.
+    pub fn con_push(mut self, push_activo: bool) -> Self {
+        self.push_activo = push_activo;
+        self
     }
 
     /// Anota el chat. Un aviso nuevo de la misma sesión reemplaza al anterior, salvo una espera sobre otra espera: es la
     /// misma espera (un permiso y su notificación, o un recordatorio), así que conserva su hora y si ya se empujó.
     /// Un "Terminó" de un chat que no se puede enfocar (origen desconocido) no entra, pero igual saca al viejo: no hay
     /// a dónde llevarte. Una espera sin origen sí entra: no se puede enfocar, pero sí avisar al celular.
-    pub fn agregar(&mut self, mut entrada: Entrada) {
+    #[cfg(test)]
+    pub fn agregar(&mut self, entrada: Entrada) {
+        self.agregar_con_presencia(entrada, None);
+    }
+
+    /// Como `agregar`, sabiendo cuánto hace que no tocás nada: una espera vieja sobre la que hubo input ya la contestaste,
+    /// así que la nueva empieza de cero en vez de fundirse con ella.
+    pub fn agregar_con_presencia(&mut self, mut entrada: Entrada, inactivo_ms: Option<u64>) {
         let anterior = self.entradas.iter().position(|e| e.clave == entrada.clave);
-        if let Some(i) = anterior.filter(|&i| entrada.clase == Clase::Espera && self.entradas[i].clase == Clase::Espera) {
+        let entra = entra_en_cola(entrada.clase, &entrada.destino.origen, self.push_activo);
+        let misma = |i: &usize| misma_espera(inactivo_ms, self.entradas[*i].desde_ms, entrada.desde_ms);
+        if let Some(i) = anterior.filter(|&i| entra && entrada.clase == Clase::Espera && self.entradas[i].clase == Clase::Espera).filter(misma) {
             entrada.desde_ms = self.entradas[i].desde_ms;
             let ya_empujada = self.entradas[i].espera.as_ref().is_some_and(|x| x.empujada);
             if let Some(x) = entrada.espera.as_mut() {
@@ -73,7 +112,7 @@ impl Cola {
             return;
         }
         self.quitar(&entrada.clave);
-        if entrada.clase == Clase::Espera || entrada.destino.origen != Origen::Ninguno {
+        if entra {
             self.entradas.push(entrada);
         }
     }
@@ -177,6 +216,10 @@ impl Cola {
 //   Un "Terminó" la reemplaza, y una espera que ya se atendió (se quitó) vuelve a empezar de cero.
 // - Atendida = chat al frente Y input tuyo posterior al inicio de la espera (frente sin input: te fuiste). Input justo en el
 //   inicio no cuenta; sin poder medir el input se confía en el frente.
+// - Espera de un chat al frente: se anota solo con el celular configurado y vos quieto ACTIVO_MS; activo (o sin medir) ya la viste.
+// - Espera sobre espera: se funde solo sin input tuyo desde que empezó la anterior (input justo en el inicio no cuenta; sin
+//   datos se funde); con input posterior es una espera nueva (nueva hora, puede empujarse de nuevo).
+// - Sin celular configurado una espera sin origen no entra (ni queda la vieja): el popup puede cerrarse al rato.
 // - Reloj del celular: solo mientras quede una espera sin empujar. Popup: no se cierra con un envío al celular en vuelo.
 #[cfg(test)]
 mod tests {
@@ -677,5 +720,89 @@ mod tests {
         let mut c = Cola::nueva(30 * MIN);
         assert!(c.esperas_a_empujar(&todas).is_empty());
         assert!(!c.hay_esperas_sin_empujar());
+    }
+
+    #[test]
+    fn en_frente_se_anota_solo_con_push_y_el_usuario_quieto() {
+        assert!(encolar_en_frente(Some(ACTIVO_MS), true)); // justo en el umbral: quieto
+        assert!(encolar_en_frente(Some(10 * MIN), true));
+        assert!(!encolar_en_frente(Some(ACTIVO_MS - 1), true)); // activo: ya lo estás viendo
+        assert!(!encolar_en_frente(Some(0), true));
+        assert!(!encolar_en_frente(None, true)); // sin medir: se confía en el frente
+        assert!(!encolar_en_frente(Some(10 * MIN), false)); // sin celular no hay para qué
+    }
+
+    #[test]
+    fn misma_espera_solo_si_no_hubo_input_desde_que_empezo() {
+        let (desde, ahora) = (1_000, 11_000);
+        assert!(misma_espera(Some(10_000), desde, ahora)); // último input justo en `desde`: no es posterior
+        assert!(misma_espera(Some(60_000), desde, ahora));
+        assert!(!misma_espera(Some(9_999), desde, ahora)); // input posterior: la contestaste
+        assert!(!misma_espera(Some(0), desde, ahora));
+        assert!(misma_espera(None, desde, ahora)); // sin datos: conservador
+        assert!(misma_espera(Some(1), 6_000, 5_000)); // reloj hacia atrás: nada posterior que medir
+    }
+
+    #[test]
+    fn entra_en_cola_segun_clase_origen_y_push() {
+        let ventana = Origen::Ventana { hwnd: 1, titulo: String::new() };
+        for push in [true, false] {
+            assert!(entra_en_cola(Clase::Espera, &ventana, push));
+            assert!(entra_en_cola(Clase::Termino, &ventana, push));
+            assert!(!entra_en_cola(Clase::Termino, &Origen::Ninguno, push));
+        }
+        assert!(entra_en_cola(Clase::Espera, &Origen::Ninguno, true));
+        assert!(!entra_en_cola(Clase::Espera, &Origen::Ninguno, false));
+    }
+
+    #[test]
+    fn sin_push_una_espera_sin_origen_no_entra_y_saca_a_la_vieja() {
+        let mut c = Cola::nueva(30 * MIN).con_push(false);
+        c.agregar(sin_origen("z", Clase::Espera, 3));
+        assert!(c.vacia());
+        c.agregar(entrada("z", Clase::Espera, 4));
+        c.agregar(sin_origen("z", Clase::Espera, 5));
+        assert!(c.vacia());
+        c.agregar(entrada("a", Clase::Espera, 6)); // con origen sí entra
+        assert_eq!(claves(&c), ["a"]);
+    }
+
+    #[test]
+    fn duplicado_con_el_usuario_ausente_se_funde_y_empuja_una_sola_vez() {
+        let mut c = Cola::nueva(30 * MIN);
+        c.agregar_con_presencia(entrada("a", Clase::Espera, 0), Some(5 * MIN));
+        assert_eq!(c.esperas_a_empujar(&todas).len(), 1);
+        c.agregar_con_presencia(entrada("a", Clase::Espera, 2_000), Some(5 * MIN + 2_000));
+        assert_eq!((c.entradas().len(), c.entradas()[0].desde_ms), (1, 0));
+        assert!(c.esperas_a_empujar(&todas).is_empty());
+    }
+
+    #[test]
+    fn contestada_y_nueva_espera_empieza_de_cero() {
+        let mut c = Cola::nueva(30 * MIN);
+        c.agregar_con_presencia(entrada("a", Clase::Espera, 0), Some(0));
+        // hubo input hace 1 s, la espera vieja empezó hace 10 s: la contestaste
+        c.agregar_con_presencia(entrada("a", Clase::Espera, 10_000), Some(1_000));
+        assert_eq!((c.entradas().len(), c.entradas()[0].desde_ms), (1, 10_000));
+    }
+
+    #[test]
+    fn nueva_espera_tras_un_push_con_input_de_por_medio_puede_empujar_de_nuevo() {
+        let mut c = Cola::nueva(30 * MIN);
+        c.agregar(entrada("a", Clase::Espera, 0));
+        assert_eq!(c.esperas_a_empujar(&todas).len(), 1);
+        c.agregar_con_presencia(entrada("a", Clase::Espera, 600_000), Some(30_000));
+        let otra = c.esperas_a_empujar(&todas);
+        assert_eq!((otra.len(), otra[0].desde_ms), (1, 600_000));
+    }
+
+    #[test]
+    fn sin_datos_de_presencia_el_duplicado_se_funde() {
+        let mut c = Cola::nueva(30 * MIN);
+        c.agregar_con_presencia(entrada("a", Clase::Espera, 0), None);
+        c.esperas_a_empujar(&todas);
+        c.agregar_con_presencia(entrada("a", Clase::Espera, 9_000), None);
+        assert_eq!(c.entradas()[0].desde_ms, 0);
+        assert!(c.esperas_a_empujar(&todas).is_empty());
     }
 }

@@ -33,8 +33,9 @@ está esperando, y con un clic te lleva a él, sea un chat de la extensión de V
   aviso a tu teléfono: "<proyecto> · Te toca" y "Necesita permiso para Bash" o "Te hizo una pregunta". Es uno solo por
   espera, aunque lleguen avisos repetidos del mismo chat (un permiso y su notificación, o un recordatorio). Si
   contestás, o tocás algo estando en ese chat, o volvés a la PC antes, no se manda nada; un chat que quedó al frente
-  mientras te ibas sigue esperando, así que también avisa (y una espera nueva, después de atender la anterior,
-  cuenta aparte). Avisa aunque la ventana del chat no se pueda enfocar con el atajo. "Terminó" nunca se manda. Para activarlo, instalá la app de ntfy en el celular, suscribite a
+  mientras te ibas (un minuto o más sin tocar nada) sigue esperando, así que también avisa; si estás tocando algo, ya
+  lo estás viendo. Una espera nueva, después de contestar o de tocar algo desde la anterior, cuenta aparte. Sin
+  el aviso configurado, estas esperas no mantienen abierto el popup. Avisa aunque la ventana del chat no se pueda enfocar con el atajo. "Terminó" nunca se manda. Para activarlo, instalá la app de ntfy en el celular, suscribite a
   un tópico y poné su nombre en `%USERPROFILE%\.claude\ntfy-topico.txt` (una línea) o en `ajustes.json`:
   `"ntfy_topico": "mi-tópico-largo"` (de 1 a 64 caracteres: letras, números, `-` y `_`). Sin tópico queda apagado, en
   silencio; si el tópico o el servidor no sirven, el motivo queda en `errores.log` (sin repetir el tópico). También se
