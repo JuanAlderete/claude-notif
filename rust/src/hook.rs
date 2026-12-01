@@ -1,7 +1,7 @@
 //! Hook de Claude Code: stdin -> aviso -> popup. Nunca espera al popup, salvo un PermissionRequest con botones:
 //! ese espera la decisión de la tarjeta (con tope) y, ante cualquier problema, no decide nada.
 
-use crate::aviso::{Aviso, Contexto, construir};
+use crate::aviso::{Agente, Aviso, Contexto, construir};
 use crate::permiso::{Decision, Pedido, Plazo};
 use crate::registro::{Evento, evento_de};
 
@@ -14,6 +14,8 @@ pub enum Resultado {
     Error,
     /// PermissionRequest con botones: lo que hay que contestarle a Claude Code.
     Decidido(Decision),
+    /// Lo mismo para un permiso de opencode: se contesta con otro formato.
+    DecididoOpencode(Decision),
 }
 
 pub trait Puertos {
@@ -47,7 +49,11 @@ pub fn procesar(crudo: &str, ctx: &Contexto, p: &dyn Puertos) -> Resultado {
     }
     let aviso = construido.aviso;
     if let Some(pedido) = aviso.pedido.filter(|p| p.botones) {
-        return Resultado::Decidido(decidir(&aviso, &pedido, p, inicio_ms));
+        let decision = decidir(&aviso, &pedido, p, inicio_ms);
+        return match aviso.agente {
+            Agente::Opencode => Resultado::DecididoOpencode(decision),
+            Agente::ClaudeCode => Resultado::Decidido(decision),
+        };
     }
     if p.enviar(&aviso) {
         Resultado::Enviado
@@ -287,6 +293,64 @@ mod tests {
         let f = Falso::nuevo(false, false);
         assert_eq!(procesar(PERMISO, &ctx(), &f), Resultado::Decidido(Decision::SinDecision));
         assert_eq!((f.lanzados.borrow().len(), f.esperados.borrow().len()), (1, 0));
+    }
+
+    fn opencode(extra: &str) -> String {
+        format!(r#"{{"agente":"opencode","sesion":"ses_1","cwd":"C:/r/ordenes",{extra}}}"#)
+    }
+
+    #[test]
+    fn un_terminado_de_opencode_se_registra_y_se_envia_con_su_agente() {
+        let f = Falso::nuevo(true, true);
+        let crudo = opencode(r#""evento":"terminado","resumen":"Listo.","duracion_segundos":90"#);
+        assert_eq!(procesar(&crudo, &ctx(), &f), Resultado::Enviado);
+        assert_eq!(*f.orden.borrow(), ["registrar", "enviar"]);
+        let r = f.registrados.borrow();
+        assert_eq!((r[0].agente, r[0].sesion.as_str(), r[0].duracion_s, r[0].suprimido), (crate::aviso::Agente::Opencode, "ses_1", Some(90), false));
+    }
+
+    #[test]
+    fn un_terminado_corto_de_opencode_se_registra_suprimido_y_no_avisa() {
+        let f = Falso::nuevo(true, true);
+        let c = Contexto { min_turno_segundos: 30, ..ctx() };
+        assert_eq!(procesar(&opencode(r#""evento":"terminado","resumen":"ok","duracion_segundos":4"#), &c, &f), Resultado::Ignorado);
+        assert_eq!((f.envios.get(), f.lanzados.borrow().len(), f.registrados.borrow().len()), (0, 0, 1));
+        assert!(f.registrados.borrow()[0].suprimido);
+    }
+
+    #[test]
+    fn el_permiso_de_opencode_espera_la_decision_y_la_devuelve_para_opencode() {
+        let crudo = opencode(r#""evento":"permiso","herramienta":"bash","accion":"git push""#);
+        for d in [Decision::Permitir, Decision::Rechazar, Decision::SinDecision] {
+            let f = Falso { respuesta: d, ..Falso::nuevo(true, true) };
+            assert_eq!(procesar(&crudo, &ctx(), &f), Resultado::DecididoOpencode(d));
+            let pedidos = f.pedidos.borrow();
+            assert_eq!((pedidos[0].0.resumen.as_str(), pedidos[0].0.agente), ("git push", crate::aviso::Agente::Opencode));
+        }
+        // Sin popup: lo lanza y se engancha, igual que con Claude Code.
+        let f = Falso { respuesta_tras_lanzar: Decision::Permitir, ..Falso::nuevo(false, true) };
+        assert_eq!(procesar(&crudo, &ctx(), &f), Resultado::DecididoOpencode(Decision::Permitir));
+        // Y el de Claude Code sigue siendo el de siempre.
+        assert_eq!(procesar(PERMISO, &ctx(), &Falso::nuevo(true, true)), Resultado::Decidido(Decision::SinDecision));
+    }
+
+    #[test]
+    fn una_pregunta_o_un_permiso_sin_botones_de_opencode_no_esperan() {
+        for crudo in [opencode(r#""evento":"pregunta","pregunta":"¿A o B?""#), opencode(r#""evento":"permiso","accion":"ls""#)] {
+            let f = Falso::nuevo(true, true);
+            assert_eq!(procesar(&crudo, &ctx(), &f), Resultado::Enviado, "{crudo}");
+            assert_eq!(f.pedidos.borrow().len(), 0);
+        }
+    }
+
+    #[test]
+    fn un_payload_de_opencode_que_no_cumple_el_contrato_se_ignora_sin_registrar() {
+        for crudo in [opencode(r#""evento":"nuevo""#), r#"{"agente":"opencode","evento":"terminado","cwd":"C:/r"}"#.to_string(), r#"{"agente":"opencode""#.to_string()] {
+            let f = Falso::nuevo(true, true);
+            let r = procesar(&crudo, &ctx(), &f);
+            assert!(matches!(r, Resultado::Ignorado | Resultado::Invalido), "{crudo}");
+            assert_eq!((f.envios.get(), f.registrados.borrow().len()), (0, 0));
+        }
     }
 
     #[test]

@@ -472,6 +472,7 @@ mod tests {
             pedido: None,
             desde_notificacion: false,
             herramienta: herramienta.into(),
+            agente: crate::aviso::Agente::ClaudeCode,
         }
     }
 
