@@ -124,9 +124,8 @@ También avisa de las sesiones de [opencode](https://opencode.ai): "Terminó" (o
 no molestar y el registro funcionan igual que con Claude Code.
 
 - **Cómo se instala:** el mismo `instalar`. El plugin viene dentro del exe y se escribe en
-  `~/.config/opencode/plugins/claude-notif.ts` solo si existe `~/.config/opencode/`. No toca `opencode.json`. Volver a
-  correr `instalar` lo actualiza (por ejemplo si movés el exe). Si falla, `instalar` lo informa y sale con 1, pero lo de
-  Claude Code ya quedó hecho.
+  `%USERPROFILE%\.config\opencode\plugins\claude-notif.ts` solo si existe `~/.config/opencode/`. No toca `opencode.json`. Volver a
+  correr `instalar` lo actualiza (por ejemplo si movés el exe). Es independiente de lo de Claude Code: se intenta aunque este falle, y si algo falla `instalar` lo informa y sale con 1.
 - **Requisitos:** opencode 2.x con la API V2 de plugins (verificado en 2.4.3).
 - **Desinstalar:** borrá `~/.config/opencode/plugins/claude-notif.ts`.
 - **Límites conocidos:**

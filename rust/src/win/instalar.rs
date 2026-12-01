@@ -82,27 +82,53 @@ fn pasos() -> Result<Vec<String>, String> {
     Ok(hecho)
 }
 
-/// Paso aparte: si falla se informa y el código de salida es 1, pero lo de Claude Code ya quedó hecho.
+type ResultadoPlugin = Result<Option<(PathBuf, Accion)>, String>;
+
+/// Sin `USERPROFILE` no hay opencode que cablear (se omite); un exe con ruta no Unicode no se puede escribir en el plugin.
+fn plugin_para(home: Option<&str>, exe: Option<&str>) -> ResultadoPlugin {
+    let Some(home) = home else { return Ok(None) };
+    let exe = exe.ok_or("la ruta del exe no es Unicode válido; no se escribe un plugin que apunte a un exe inexistente")?;
+    instalar_plugin(Path::new(home), exe)
+}
+
+/// Devuelve (es_error, línea a mostrar).
+fn informe_plugin(r: ResultadoPlugin) -> (bool, String) {
+    match r {
+        Ok(None) => (false, "· opencode no está instalado, se omite el plugin".to_string()),
+        Ok(Some((ruta, Accion::SinCambios))) => (false, format!("✓ Plugin de opencode ya estaba al día en {}", ruta.display())),
+        Ok(Some((ruta, _))) => (false, format!("✓ Plugin de opencode instalado en {}", ruta.display())),
+        Err(e) => (true, format!("✗ Plugin de opencode: {e}")),
+    }
+}
+
+fn codigo_final(claude: i32, plugin: i32) -> i32 {
+    claude.max(plugin)
+}
+
+/// Paso independiente de Claude Code: si falla se informa y el código de salida es 1.
 fn instalar_plugin_opencode() -> i32 {
-    let resultado = std::env::current_exe().map_err(|e| e.to_string()).and_then(|exe| {
-        let home = std::env::var("USERPROFILE").map_err(|e| e.to_string())?;
-        instalar_plugin(Path::new(&home), &exe.to_string_lossy())
-    });
-    match resultado {
-        Ok(None) => {
-            println!("· opencode no está instalado, se omite el plugin");
-            0
-        }
-        Ok(Some((ruta, Accion::SinCambios))) => {
-            println!("✓ Plugin de opencode ya estaba al día en {}", ruta.display());
-            0
-        }
-        Ok(Some((ruta, _))) => {
-            println!("✓ Plugin de opencode instalado en {}", ruta.display());
+    let home = std::env::var("USERPROFILE").ok();
+    let exe = std::env::current_exe().ok();
+    let resultado = plugin_para(home.as_deref(), exe.as_deref().and_then(|e| e.to_str()));
+    let (error, linea) = informe_plugin(resultado);
+    if error {
+        eprintln!("{linea}");
+    } else {
+        println!("{linea}");
+    }
+    i32::from(error)
+}
+
+fn instalar_claude() -> i32 {
+    match pasos() {
+        Ok(hecho) => {
+            for h in hecho {
+                println!("✓ {h}");
+            }
             0
         }
         Err(e) => {
-            eprintln!("✗ Plugin de opencode: {e}");
+            eprintln!("✗ {e}");
             1
         }
     }
@@ -110,18 +136,8 @@ fn instalar_plugin_opencode() -> i32 {
 
 pub fn instalar() -> i32 {
     super::adjuntar_consola();
-    match pasos() {
-        Ok(hecho) => {
-            for h in hecho {
-                println!("✓ {h}");
-            }
-            instalar_plugin_opencode()
-        }
-        Err(e) => {
-            eprintln!("✗ {e}");
-            1
-        }
-    }
+    let claude = instalar_claude();
+    codigo_final(claude, instalar_plugin_opencode())
 }
 
 #[cfg(test)]
@@ -137,6 +153,38 @@ mod pruebas {
 
     fn con_opencode(home: &Path) {
         std::fs::create_dir_all(plugin_opencode::carpeta_opencode(home)).unwrap();
+    }
+
+    #[test]
+    fn sin_userprofile_se_omite_el_plugin_sin_error() {
+        assert_eq!(plugin_para(None, Some(r"C:\a\x.exe")), Ok(None));
+    }
+
+    #[test]
+    fn exe_no_unicode_falla_con_mensaje_claro() {
+        let home = home_temporal("nounicode");
+        con_opencode(&home);
+        let e = plugin_para(Some(home.to_str().unwrap()), None).unwrap_err();
+        assert!(e.contains("Unicode"), "{e}");
+        assert!(!plugin_opencode::ruta_plugin(&home).exists());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn el_codigo_final_es_el_peor_de_los_dos_pasos() {
+        assert_eq!(codigo_final(0, 0), 0);
+        assert_eq!(codigo_final(1, 0), 1);
+        assert_eq!(codigo_final(0, 1), 1);
+        assert_eq!(codigo_final(1, 1), 1);
+    }
+
+    #[test]
+    fn informe_del_plugin_cubre_los_cuatro_resultados() {
+        assert_eq!(informe_plugin(Ok(None)), (false, "· opencode no está instalado, se omite el plugin".to_string()));
+        let r = PathBuf::from("p.ts");
+        assert!(informe_plugin(Ok(Some((r.clone(), Accion::SinCambios)))).1.contains("ya estaba al día"));
+        assert!(informe_plugin(Ok(Some((r, Accion::Crear)))).1.contains("instalado en"));
+        assert_eq!(informe_plugin(Err("x".into())), (true, "✗ Plugin de opencode: x".to_string()));
     }
 
     #[test]
