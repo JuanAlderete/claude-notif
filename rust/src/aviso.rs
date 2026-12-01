@@ -199,7 +199,7 @@ pub fn construir(entrada: &Value, ctx: &Contexto) -> Option<Construido> {
         }
         _ => return None,
     };
-    let (proyecto, carpeta, worktree) = ubicar(cwd);
+    let (proyecto, carpeta, worktree) = ubicar_con(cwd, ctx.leer_archivo);
     let sesion = texto_de("session_id");
     let aviso = Aviso {
         estado,
@@ -322,6 +322,70 @@ pub fn ubicar(cwd: &str) -> (String, String, String) {
         }
     }
     (ultimo_segmento(cwd).to_string(), cwd.to_string(), String::new())
+}
+
+/// Como `ubicar`, pero además reconoce un worktree de git que vive fuera de `.claude/worktrees`: un `.git` que es un
+/// ARCHIVO con `gitdir: <repo>/.git/worktrees/<nombre>` lo ubica en el repo principal. Sube desde el cwd por las carpetas
+/// padre hasta la raíz de la unidad, con una lectura (`leer`, inyectada) por nivel. El worktree se nombra con el `<nombre>`
+/// del gitdir. Submódulos, `.git` carpeta, contenido roto o rutas de red caen al resultado de `ubicar`.
+/// Con la marca `.claude/worktrees` no lee nada.
+pub fn ubicar_con(cwd: &str, leer: &dyn Fn(&str) -> Option<String>) -> (String, String, String) {
+    let base = ubicar(cwd);
+    // Ya resuelto por la marca (no pide lectura), o ruta que no se toca (UNC / relativa: leerla conecta por SMB).
+    if !base.2.is_empty() || !crate::uri::ruta_local_valida(cwd) {
+        return base;
+    }
+    let normal = cwd.replace('\\', "/");
+    let mut dir = normal.trim_end_matches('/');
+    while !dir.is_empty() && !dir.ends_with(':') {
+        if let Some(contenido) = leer(&format!("{dir}/.git")) {
+            return worktree_de_gitdir(&contenido, dir).unwrap_or(base);
+        }
+        match dir.rfind('/') {
+            Some(p) => dir = &dir[..p],
+            None => break,
+        }
+    }
+    base
+}
+
+/// `(proyecto, raíz del repo principal, worktree)` si el contenido de un `.git` apunta a `<repo>/.git/worktrees/<nombre>`.
+fn worktree_de_gitdir(contenido: &str, dir: &str) -> Option<(String, String, String)> {
+    const MARCA: &str = "/.git/worktrees/";
+    let ruta = contenido.lines().next()?.strip_prefix("gitdir:")?.trim().replace('\\', "/");
+    if ruta.is_empty() {
+        return None;
+    }
+    let absoluta = if ruta.starts_with('/') || crate::uri::ruta_local_valida(&ruta) { ruta } else { normalizar(&format!("{dir}/{ruta}")) };
+    // Las rutas de red no se aceptan ni como destino: el clic acabaría tocándolas.
+    if !crate::uri::ruta_local_valida(&absoluta) {
+        return None;
+    }
+    let p = absoluta.to_ascii_lowercase().find(MARCA)?; // ASCII: mismas posiciones que el original
+    let nombre = absoluta[p + MARCA.len()..].split('/').next().filter(|n| !n.is_empty())?;
+    let raiz = &absoluta[..p];
+    let repo = ultimo_segmento(raiz);
+    if repo.is_empty() || repo.ends_with(':') {
+        return None;
+    }
+    Some((repo.to_string(), raiz.to_string(), nombre.to_string()))
+}
+
+/// Resuelve `.` y `..` de una ruta con `/`.
+fn normalizar(ruta: &str) -> String {
+    let mut partes: Vec<&str> = vec![];
+    for s in ruta.split('/') {
+        match s {
+            "." => {}
+            ".." => {
+                if partes.len() > 1 {
+                    partes.pop();
+                }
+            }
+            _ => partes.push(s),
+        }
+    }
+    partes.join("/")
 }
 
 pub(crate) fn iniciales(nombre: &str) -> String {
@@ -589,8 +653,11 @@ rm -rf ~" })));
     #[test]
     fn sin_mensaje_toma_el_ultimo_texto_del_transcript() {
         let leidos = RefCell::new(vec![]);
+        // Las lecturas de `.git` (resolución de worktrees) no cuentan: acá importa qué se pide del transcript.
         let leer = |p: &str| {
-            leidos.borrow_mut().push(p.to_string());
+            if !p.ends_with("/.git") {
+                leidos.borrow_mut().push(p.to_string());
+            }
             Some(transcript())
         };
         let a = construir_aviso(&base(json!({ "hook_event_name": "Stop", "transcript_path": "C:/t.jsonl" })), &ctx(&leer)).unwrap();
@@ -613,8 +680,10 @@ rm -rf ~" })));
         let a = construir_aviso(&base(json!({ "hook_event_name": "Stop", "transcript_path": "x" })), &ctx(&sin_archivo)).unwrap();
         assert_eq!((a.estado, a.resumen.as_str()), (Estado::Termino, ""));
         let leyo = RefCell::new(false);
-        let leer = |_: &str| {
-            *leyo.borrow_mut() = true;
+        let leer = |p: &str| {
+            if !p.ends_with("/.git") {
+                *leyo.borrow_mut() = true;
+            }
             Some(transcript())
         };
         let b = construir_aviso(&base(json!({ "hook_event_name": "Stop" })), &ctx(&leer)).unwrap();
@@ -801,8 +870,10 @@ rm -rf ~" })));
     #[test]
     fn el_transcript_se_lee_una_sola_vez_para_resumen_y_duracion() {
         let lecturas = RefCell::new(0);
-        let leer = |_: &str| {
-            *lecturas.borrow_mut() += 1;
+        let leer = |p: &str| {
+            if !p.ends_with("/.git") {
+                *lecturas.borrow_mut() += 1;
+            }
             Some([pedido("2026-11-30T14:00:00Z"), json!({ "type": "assistant", "message": { "content": "Resumen del transcript" } }).to_string()].join("\n"))
         };
         let c = Contexto { ahora_ms: T0 + 60_000, min_turno_segundos: 30, ..ctx(&leer) };
@@ -970,5 +1041,117 @@ rm -rf ~" })));
         assert_eq!(con.texto_estado(), "Terminó en 4m 12s · 2 archivos");
         assert_eq!(o(Aviso { estado: Estado::Permiso, ..stop("ok") }).texto_estado(), "Te toca · necesita permiso · opencode");
         assert_eq!(o(Aviso { estado: Estado::Pregunta, ..stop("ok") }).texto_estado(), "Te hizo una pregunta · opencode");
+    }
+
+    // --- ubicar_con: worktrees fuera de .claude/worktrees ---
+    const GITDIR: &str = "gitdir: E:/Users/Muli/Documents/Proyectos/pan-comido-mvp/.git/worktrees/diseno-sistema\n";
+    fn esperado() -> (String, String, String) {
+        ("pan-comido-mvp".into(), "E:/Users/Muli/Documents/Proyectos/pan-comido-mvp".into(), "diseno-sistema".into())
+    }
+    /// Lector falso: solo conoce `archivos` (un directorio o un archivo ausente leen `None`) y anota cada lectura.
+    fn lector<'a>(archivos: Vec<(&'a str, &'a str)>, llamadas: &'a RefCell<Vec<String>>) -> impl Fn(&str) -> Option<String> + 'a {
+        move |r| {
+            llamadas.borrow_mut().push(r.to_string());
+            archivos.iter().find(|(k, _)| *k == r).map(|(_, v)| v.to_string())
+        }
+    }
+
+    #[test]
+    fn worktree_externo_se_resuelve_al_repo_principal() {
+        let ll = RefCell::new(vec![]);
+        let l = lector(vec![("E:/tmp/diseno-sistema/.git", GITDIR)], &ll);
+        assert_eq!(ubicar_con(r"E:\tmp\diseno-sistema", &l), esperado());
+        let ll2 = RefCell::new(vec![]);
+        let l2 = lector(vec![("D:/w/otro/.git", "gitdir: C:/r/mi-repo/.git/worktrees/otro")], &ll2);
+        assert_eq!(ubicar_con("D:/w/otro", &l2), ("mi-repo".into(), "C:/r/mi-repo".into(), "otro".into()));
+    }
+
+    #[test]
+    fn subcarpeta_del_worktree_sube_hasta_el_git() {
+        let ll = RefCell::new(vec![]);
+        let l = lector(vec![("E:/tmp/diseno-sistema/.git", GITDIR)], &ll);
+        assert_eq!(ubicar_con(r"E:\tmp\diseno-sistema\src\app", &l), esperado());
+        assert_eq!(ll.borrow().len(), 3, "una lectura por nivel: {:?}", ll.borrow());
+    }
+
+    #[test]
+    fn gitdir_con_barras_invertidas_y_mayusculas_distintas() {
+        let ll = RefCell::new(vec![]);
+        let l = lector(vec![("E:/tmp/x/.git", r"gitdir: E:\Users\Muli\pan-comido-mvp\.GIT\Worktrees\diseno-sistema")], &ll);
+        assert_eq!(ubicar_con("E:/tmp/x", &l), ("pan-comido-mvp".into(), "E:/Users/Muli/pan-comido-mvp".into(), "diseno-sistema".into()));
+    }
+
+    #[test]
+    fn gitdir_relativo_se_resuelve_contra_la_carpeta_del_git() {
+        let ll = RefCell::new(vec![]);
+        let l = lector(vec![("E:/tmp/wt/.git", "gitdir: ../repos/principal/.git/worktrees/wt")], &ll);
+        assert_eq!(ubicar_con("E:/tmp/wt", &l), ("principal".into(), "E:/tmp/repos/principal".into(), "wt".into()));
+    }
+
+    #[test]
+    fn submodulo_queda_como_antes() {
+        let ll = RefCell::new(vec![]);
+        let l = lector(vec![("E:/r/sub/.git", "gitdir: E:/r/.git/modules/sub")], &ll);
+        assert_eq!(ubicar_con("E:/r/sub", &l), ubicar("E:/r/sub"));
+    }
+
+    #[test]
+    fn git_directorio_o_ilegible_cae_al_comportamiento_actual() {
+        let ll = RefCell::new(vec![]);
+        let l = lector(vec![], &ll); // un directorio .git lee None
+        assert_eq!(ubicar_con("E:/tmp/diseno-sistema", &l), ubicar("E:/tmp/diseno-sistema"));
+    }
+
+    #[test]
+    fn contenido_malformado_cae_al_comportamiento_actual() {
+        let malos = ["", "gitdir:", "gitdir:   \n", "E:/r/.git/worktrees/x", "gitdir: E:/r/.git/worktrees/", "gitdir: E:/r/.git/worktrees", r"gitdir: \\srv/r/.git/worktrees/x"];
+        for malo in malos {
+            let ll = RefCell::new(vec![]);
+            let l = lector(vec![("E:/tmp/w/.git", malo)], &ll);
+            assert_eq!(ubicar_con("E:/tmp/w", &l), ubicar("E:/tmp/w"), "{malo:?}");
+        }
+    }
+
+    #[test]
+    fn cwd_de_red_o_relativo_nunca_lee() {
+        for cwd in [r"\\srv\share\wt", "//srv/share/wt", "relativa/wt"] {
+            let ll = RefCell::new(vec![]);
+            let l = lector(vec![("//srv/share/wt/.git", GITDIR)], &ll);
+            assert_eq!(ubicar_con(cwd, &l), ubicar(cwd), "{cwd}");
+            assert!(ll.borrow().is_empty(), "{cwd}: {:?}", ll.borrow());
+        }
+    }
+
+    #[test]
+    fn gitdir_de_red_se_ignora() {
+        let ll = RefCell::new(vec![]);
+        let l = lector(vec![("E:/tmp/w/.git", "gitdir: //srv/r/.git/worktrees/x")], &ll);
+        assert_eq!(ubicar_con("E:/tmp/w", &l), ubicar("E:/tmp/w"));
+    }
+
+    #[test]
+    fn la_marca_claude_worktrees_no_lee() {
+        let ll = RefCell::new(vec![]);
+        let l = lector(vec![], &ll);
+        assert_eq!(ubicar_con("E:/r/app/.claude/worktrees/rama", &l), ("app".into(), "E:/r/app".into(), "rama".into()));
+        assert!(ll.borrow().is_empty());
+    }
+
+    #[test]
+    fn la_subida_termina_en_la_raiz_de_la_unidad() {
+        let ll = RefCell::new(vec![]);
+        let l = lector(vec![], &ll);
+        assert_eq!(ubicar_con(r"C:\", &l), ubicar(r"C:\"));
+        assert_eq!(ubicar_con(r"C:\a\b", &l), ubicar(r"C:\a\b"));
+        assert!(ll.borrow().len() <= 3, "{:?}", ll.borrow());
+    }
+
+    #[test]
+    fn construir_con_worktree_externo_usa_el_repo_principal() {
+        let leer = |r: &str| (r == "E:/tmp/diseno-sistema/.git").then(|| GITDIR.to_string());
+        let c = ctx(&leer);
+        let entrada = json!({"hook_event_name":"Stop","cwd":r"E:\tmp\diseno-sistema","last_assistant_message":"listo","session_id":"s"});
+        let a = construir_aviso(&entrada, &c).unwrap();
+        assert_eq!((a.proyecto, a.carpeta, a.worktree), esperado());
     }
 }

@@ -84,7 +84,7 @@ pub fn construir(entrada: &Value, ctx: &Contexto) -> Option<Construido> {
     };
     // La acción de un permiso es un comando o una ruta: no es markdown, no se limpia.
     let resumen = if pedido.is_some() { aviso::recortar(&cuerpo) } else { aviso::recortar(&aviso::limpiar_markdown(&cuerpo)) };
-    let (proyecto, carpeta, worktree) = aviso::ubicar(cwd);
+    let (proyecto, carpeta, worktree) = aviso::ubicar_con(cwd, ctx.leer_archivo);
     let aviso = Aviso {
         estado,
         iniciales: aviso::iniciales(&proyecto),
@@ -151,6 +151,19 @@ mod tests {
 
     fn permiso(herramienta: &str, accion: &str) -> crate::aviso::Aviso {
         aviso(json!({ "evento": "permiso", "herramienta": herramienta, "accion": accion }))
+    }
+
+    #[test]
+    fn un_worktree_fuera_de_claude_se_ubica_en_el_repo_principal() {
+        let leer = |r: &str| (r == "E:/tmp/diseno-sistema/.git").then(|| "gitdir: E:/Repos/ordenes/.git/worktrees/diseno-sistema
+".to_string());
+        let ctx = Contexto { leer_archivo: &leer, ..ctx_con(0, 300) };
+        let entrada = base(json!({ "evento": "terminado", "cwd": r"E:\tmp\diseno-sistema", "resumen": "ok" }));
+        let a = construir(&entrada, &ctx).unwrap().aviso;
+        assert_eq!((a.proyecto.as_str(), a.carpeta.as_str(), a.worktree.as_str()), ("ordenes", "E:/Repos/ordenes", "diseno-sistema"));
+        // Un cwd normal sin `.git` legible queda como estaba.
+        let b = aviso(json!({ "evento": "terminado", "resumen": "ok" }));
+        assert_eq!((b.proyecto.as_str(), b.worktree.as_str()), ("ordenes", ""));
     }
 
     // --- terminado ---
