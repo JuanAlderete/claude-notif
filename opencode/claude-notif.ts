@@ -19,7 +19,7 @@
 //
 // Instalación: este archivo es el plugin entero (un solo .ts, solo módulos de node). `EXE` lo reemplaza el instalador;
 // sin reemplazo se usa la variable CLAUDE_NOTIF_EXE; sin ninguno de los dos, el plugin queda apagado en silencio.
-// Las funciones puras se exportan para probarlas con `node --experimental-strip-types --test opencode/claude-notif.test.ts`.
+// Las funciones puras y el manejador se exportan para probarlos: `node --experimental-strip-types --test "opencode/*.test.ts"` (desde la raíz del repo).
 
 import { spawn as spawnNode } from "node:child_process"
 import { appendFileSync, existsSync, mkdirSync } from "node:fs"
@@ -30,7 +30,7 @@ const EXE = "__CLAUDE_NOTIF_EXE__"
 
 // ───────────────────────────── lógica pura ─────────────────────────────
 
-const MAX_SESIONES = 200
+const MAX_ENTRADAS = 200
 const MAX_TEXTO_GUARDADO = 2_000
 const MAX_TEXTO_PAYLOAD = 1_000
 
@@ -65,7 +65,7 @@ export function recortar(texto: string, max: number): string {
 
 /** Los mapas del estado no crecen sin límite: al pasarse se descarta lo más viejo. */
 function acotar<V>(mapa: Map<string, V>): void {
-  while (mapa.size > MAX_SESIONES) mapa.delete(mapa.keys().next().value as string)
+  while (mapa.size > MAX_ENTRADAS) mapa.delete(mapa.keys().next().value as string)
 }
 
 const esObjeto = (v: unknown): v is Record<string, any> => typeof v === "object" && v !== null
