@@ -47,6 +47,40 @@ está esperando, y con un clic te lleva a él, sea un chat de la extensión de V
 - No avisa si ya estás mirando ese chat; en una terminal con varias pestañas, solo cuenta la pestaña del chat.
 - También deja una copia en el Centro de notificaciones de Windows (sin banner), si las notificaciones están activadas.
 
+## Registro y resumen
+
+Cada evento del hook que avisa (o que avisaría: también los turnos cortos que se silencian) deja una línea en
+`%LOCALAPPDATA%\claude-notif\registro.jsonl`:
+
+```json
+{"ts":1796050000000,"sesion":"a-1","proyecto":"ordenes","evento":"termino","duracion_s":252,"resultado":"ok","inicio":1796049748000}
+```
+
+- `ts`: cuándo pasó (milisegundos desde 1970, UTC). `evento`: `termino`, `permiso` o `pregunta`. `duracion_s` y
+  `resultado` (`ok`, `fallo`, `pregunta`) aparecen solo cuando se pudieron leer del transcript. `inicio` es cuándo
+  arrancó el turno que terminó (tu último pedido); de ahí sale cuánto tardaste en volver. `suprimido: true` marca un turno
+  corto que no avisó.
+- **Privacidad**: la línea nunca lleva el resumen del chat, comandos, rutas de archivos ni las entradas de las
+  herramientas; solo el nombre del proyecto, el id de la sesión, el tipo de evento y los tiempos. Nada sale de tu PC.
+- Escribir el registro nunca frena al hook: si falla, el motivo queda en `%TEMP%\claude-notif\errores.log` y el hook
+  sigue y sale con 0.
+- **Retención**: `"registro_dias": 90` en `ajustes.json`. Cuando la línea más vieja se pasa del límite por más de un día,
+  el archivo se reescribe sin lo viejo (a lo sumo una vez por día); las líneas rotas se descartan en esa reescritura.
+  Con `0` no se registra nada.
+
+`claude-notif.exe resumen [--dias N]` cuenta, por proyecto, los turnos, cuánto esperó Claude por vos y la mediana de
+tu tiempo de respuesta. Sin `--dias` es hoy (día calendario local); `--dias 7` son los últimos 7 días, contando hoy.
+La respuesta es el tiempo desde un "Terminó" o una pregunta hasta tu próximo pedido en esa sesión; las esperas de más de
+24 horas se ignoran (te fuiste), igual que un "Terminó" al que todavía no volviste. Un permiso no cuenta como espera.
+
+```
+Hoy
+Proyecto  Turnos  Esperó por vos  Mediana
+ordenes       12  1h 15m          10m 00s
+api            3  45s             45s
+Total         15  1h 15m          7m 30s
+```
+
 ## Rendimiento
 
 Un solo `claude-notif.exe` (~500 KB) en Rust. Medido en Windows 11:

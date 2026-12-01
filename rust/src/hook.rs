@@ -1,8 +1,9 @@
 //! Hook de Claude Code: stdin -> aviso -> popup. Nunca espera al popup, salvo un PermissionRequest con botones:
 //! ese espera la decisión de la tarjeta (con tope) y, ante cualquier problema, no decide nada.
 
-use crate::aviso::{Aviso, Contexto, construir_aviso};
+use crate::aviso::{Aviso, Contexto, construir};
 use crate::permiso::{Decision, Pedido, Plazo};
+use crate::registro::{Evento, evento_de};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Resultado {
@@ -30,13 +31,21 @@ pub trait Puertos {
     fn esperar_pedido(&self, pedido: &Pedido, plazo: &Plazo) -> Decision;
     /// Reloj monótono en milisegundos, para medir el tope total del hook.
     fn ahora_ms(&self) -> u64;
+    /// Anota el evento en el registro diario. Nunca falla hacia afuera: un error se diagnostica y el hook sigue.
+    fn registrar(&self, evento: &Evento);
 }
 
 pub fn procesar(crudo: &str, ctx: &Contexto, p: &dyn Puertos) -> Resultado {
     let inicio_ms = p.ahora_ms();
     p.guardar_diagnostico(crudo);
     let Ok(entrada) = serde_json::from_str(crudo) else { return Resultado::Invalido };
-    let Some(aviso) = construir_aviso(&entrada, ctx) else { return Resultado::Ignorado };
+    let Some(construido) = construir(&entrada, ctx) else { return Resultado::Ignorado };
+    // Se anota antes de entregar o esperar: un permiso bloqueado también queda en el registro.
+    p.registrar(&evento_de(&construido, ctx.ahora_ms));
+    if construido.suprimido {
+        return Resultado::Ignorado;
+    }
+    let aviso = construido.aviso;
     if let Some(pedido) = aviso.pedido.filter(|p| p.botones) {
         return Resultado::Decidido(decidir(&aviso, &pedido, p, inicio_ms));
     }
@@ -68,6 +77,8 @@ fn decidir(aviso: &Aviso, pedido: &Pedido, p: &dyn Puertos, inicio_ms: u64) -> D
 // - PermissionRequest con botones: popup vivo -> espera su decisión; sin popup -> lo lanza y se engancha; sin popup y
 //   sin poder lanzarlo, sin respuesta, con respuesta rota o vencida -> SinDecision (el diálogo normal de Claude Code).
 // - PermissionRequest sin botones (preguntas, planes, espera 0) y el resto de los eventos: no esperan nada.
+// - Registro: todo evento que avisa (o avisaría) se anota ANTES de entregarse o esperar; un turno corto suprimido también;
+//   entrada rota o evento ignorado, no. Anotar nunca frena ni cambia lo que sigue.
 // - Notification permission_prompt (instalaciones sin el hook nuevo): avisa sin pedido ni botones y no espera.
 #[cfg(test)]
 mod tests {
@@ -91,6 +102,9 @@ mod tests {
         restantes: RefCell<Vec<u64>>,
         /// Lo que contesta el popup recién lanzado.
         respuesta_tras_lanzar: Decision,
+        /// Lo que se anotó en el registro, y cuántos envíos / pedidos había hasta ese momento.
+        registrados: RefCell<Vec<Evento>>,
+        orden: RefCell<Vec<&'static str>>,
     }
 
     impl Falso {
@@ -108,6 +122,8 @@ mod tests {
                 tarda_en_lanzar_ms: 0,
                 restantes: RefCell::new(vec![]),
                 respuesta_tras_lanzar: Decision::SinDecision,
+                registrados: RefCell::new(vec![]),
+                orden: RefCell::new(vec![]),
             }
         }
     }
@@ -117,6 +133,7 @@ mod tests {
             self.diagnosticos.borrow_mut().push(crudo.into());
         }
         fn enviar(&self, _: &Aviso) -> bool {
+            self.orden.borrow_mut().push("enviar");
             self.envios.set(self.envios.get() + 1);
             self.popup_vivo
         }
@@ -126,6 +143,7 @@ mod tests {
             self.lanza_ok
         }
         fn pedir(&self, aviso: &Aviso, pedido: &Pedido, restante_ms: u64) -> Option<Decision> {
+            self.orden.borrow_mut().push("pedir");
             self.restantes.borrow_mut().push(restante_ms);
             self.pedidos.borrow_mut().push((aviso.clone(), *pedido));
             self.popup_vivo.then_some(self.respuesta)
@@ -136,6 +154,10 @@ mod tests {
         }
         fn ahora_ms(&self) -> u64 {
             self.reloj.get()
+        }
+        fn registrar(&self, evento: &Evento) {
+            self.orden.borrow_mut().push("registrar");
+            self.registrados.borrow_mut().push(evento.clone());
         }
     }
 
@@ -265,6 +287,47 @@ mod tests {
         let f = Falso::nuevo(false, false);
         assert_eq!(procesar(PERMISO, &ctx(), &f), Resultado::Decidido(Decision::SinDecision));
         assert_eq!((f.lanzados.borrow().len(), f.esperados.borrow().len()), (1, 0));
+    }
+
+    #[test]
+    fn cada_aviso_se_registra_antes_de_entregarse() {
+        let f = Falso::nuevo(true, true);
+        procesar(STOP, &Contexto { ahora_ms: 5_000, ..ctx() }, &f);
+        assert_eq!(*f.orden.borrow(), ["registrar", "enviar"]);
+        let r = f.registrados.borrow();
+        assert_eq!((r.len(), r[0].ts, r[0].sesion.as_str(), r[0].proyecto.as_str(), r[0].evento.clone()), (1, 5_000, "a-1", "ordenes", crate::aviso::Estado::Termino));
+        assert!(!r[0].suprimido);
+    }
+
+    #[test]
+    fn un_turno_corto_suprimido_igual_se_registra_sin_avisar() {
+        let pedido = r#"{"type":"user","timestamp":"2026-11-30T14:03:12Z","message":{"content":"hacé esto"}}"#;
+        let leer = |_: &str| Some(pedido.to_string());
+        let t0 = 1_796_047_392_000;
+        let c = Contexto { ahora_ms: t0 + 5_000, min_turno_segundos: 30, leer_archivo: &leer, ..ctx() };
+        let crudo = r#"{"hook_event_name":"Stop","session_id":"a-1","cwd":"C:/r/ordenes","last_assistant_message":"Listo.","transcript_path":"t.jsonl"}"#;
+        let f = Falso::nuevo(true, true);
+        assert_eq!(procesar(crudo, &c, &f), Resultado::Ignorado);
+        let r = f.registrados.borrow();
+        assert_eq!((r.len(), r[0].suprimido, r[0].inicio, r[0].duracion_s), (1, true, Some(t0), Some(5)));
+        assert_eq!(f.envios.get(), 0);
+    }
+
+    #[test]
+    fn el_permiso_con_botones_se_registra_antes_de_esperar_la_decision() {
+        let f = Falso::nuevo(true, true);
+        procesar(PERMISO, &ctx(), &f);
+        assert_eq!(*f.orden.borrow(), ["registrar", "pedir"]);
+        assert_eq!(f.registrados.borrow()[0].evento, crate::aviso::Estado::Permiso);
+    }
+
+    #[test]
+    fn lo_invalido_y_lo_ignorado_no_se_registran() {
+        for crudo in ["", "{no", r#"{"hook_event_name":"Notification","notification_type":"idle_prompt","cwd":"C:/r/a"}"#, r#"{"hook_event_name":"SubagentStop","cwd":"C:/r/a"}"#] {
+            let f = Falso::nuevo(true, true);
+            procesar(crudo, &ctx(), &f);
+            assert!(f.registrados.borrow().is_empty(), "{crudo}");
+        }
     }
 
     #[test]

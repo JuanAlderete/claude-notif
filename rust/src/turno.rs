@@ -122,10 +122,9 @@ fn ruta_editada(bloque: &Value) -> Option<String> {
     (!ruta.is_empty()).then(|| ruta.to_string())
 }
 
-/// Segundos de turno, o None si no se puede saber (el que llama avisa igual).
-pub fn duracion_segundos(transcript: &str, ahora_ms: i64) -> Option<u64> {
-    let inicio = inicio_del_turno(transcript)?;
-    u64::try_from(ahora_ms.checked_sub(inicio)?).ok().map(|ms| ms / 1000)
+/// Segundos de turno desde su inicio hasta ahora; None si el inicio es futuro (el que llama avisa igual).
+pub fn duracion_desde(inicio_ms: i64, ahora_ms: i64) -> Option<u64> {
+    u64::try_from(ahora_ms.checked_sub(inicio_ms)?).ok().map(|ms| ms / 1000)
 }
 
 /// 45s / 4m 12s / 1h 05m
@@ -146,6 +145,10 @@ pub fn formatear(segundos: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn duracion_segundos(transcript: &str, ahora_ms: i64) -> Option<u64> {
+        duracion_desde(inicio_del_turno(transcript)?, ahora_ms)
+    }
     use serde_json::json;
 
     const T0: i64 = 1_796_047_392_000; // 2026-11-30T14:03:12Z

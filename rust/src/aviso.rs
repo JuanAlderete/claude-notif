@@ -115,11 +115,27 @@ pub struct Contexto<'a> {
 
 const MAX_RESUMEN: usize = 330; // ~6 líneas de la tarjeta
 
+/// El aviso de un evento más lo que el registro necesita saber de él.
+pub struct Construido {
+    pub aviso: Aviso,
+    /// true: un "Terminó" de turno corto; no se avisa, pero igual es un turno.
+    pub suprimido: bool,
+    /// Cuándo empezó el turno de un Stop (ms desde 1970), si el transcript lo dice.
+    pub inicio_ms: Option<i64>,
+}
+
+/// El aviso que hay que mostrar; None si el evento no avisa (ignorado o turno corto).
+#[cfg(test)]
 pub fn construir_aviso(entrada: &Value, ctx: &Contexto) -> Option<Aviso> {
+    construir(entrada, ctx).filter(|c| !c.suprimido).map(|c| c.aviso)
+}
+
+/// Como `construir_aviso`, pero un turno corto también vuelve (marcado `suprimido`) para poder registrarlo.
+pub fn construir(entrada: &Value, ctx: &Contexto) -> Option<Construido> {
     let cwd = entrada.get("cwd")?.as_str()?;
     let texto_de = |k: &str| entrada.get(k).and_then(Value::as_str).unwrap_or("").to_string();
     let (mut duracion, mut resultado, mut archivos, mut pedido) = (None, None, None, None);
-    let mut desde_notificacion = false;
+    let (mut desde_notificacion, mut suprimido, mut inicio_ms) = (false, false, None);
     let mut nombre_herramienta = String::new();
     let (estado, texto) = match entrada.get("hook_event_name").and_then(Value::as_str)? {
         "Stop" => {
@@ -128,6 +144,7 @@ pub fn construir_aviso(entrada: &Value, ctx: &Contexto) -> Option<Aviso> {
             if t.is_empty() {
                 t = transcript.as_deref().map(ultimo_texto_del_transcript).unwrap_or_default();
             }
+            inicio_ms = transcript.as_deref().and_then(turno::inicio_del_turno);
             let resumen = transcript.as_deref().and_then(turno::resumen_del_turno);
             archivos = resumen.as_ref().map(|r| u32::try_from(r.archivos).unwrap_or(u32::MAX));
             if termina_en_pregunta(&t) {
@@ -135,10 +152,8 @@ pub fn construir_aviso(entrada: &Value, ctx: &Contexto) -> Option<Aviso> {
                 (Estado::Pregunta, t)
             } else {
                 // Duración desconocida (transcript ausente o raro): se avisa igual, sin mostrarla.
-                duracion = transcript.as_deref().and_then(|c| turno::duracion_segundos(c, ctx.ahora_ms));
-                if duracion.is_some_and(|s| s < ctx.min_turno_segundos) {
-                    return None;
-                }
+                duracion = inicio_ms.and_then(|i| turno::duracion_desde(i, ctx.ahora_ms));
+                suprimido = duracion.is_some_and(|s| s < ctx.min_turno_segundos);
                 resultado = resumen.map(|r| if r.fallo { Resultado::Fallo } else { Resultado::Ok });
                 (Estado::Termino, t)
             }
@@ -166,7 +181,7 @@ pub fn construir_aviso(entrada: &Value, ctx: &Contexto) -> Option<Aviso> {
     };
     let (proyecto, carpeta, worktree) = ubicar(cwd);
     let sesion = texto_de("session_id");
-    Some(Aviso {
+    let aviso = Aviso {
         estado,
         iniciales: iniciales(&proyecto),
         proyecto,
@@ -185,7 +200,8 @@ pub fn construir_aviso(entrada: &Value, ctx: &Contexto) -> Option<Aviso> {
         pedido,
         desde_notificacion,
         herramienta: nombre_herramienta,
-    })
+    };
+    Some(Construido { aviso, suprimido, inicio_ms })
 }
 
 fn termina_en_pregunta(texto: &str) -> bool {
@@ -678,6 +694,33 @@ rm -rf ~" })));
             assert_eq!((a.estado.clone(), a.duracion_segundos), (Estado::Termino, Some(s as u64)));
             assert_eq!(a.texto_estado(), texto);
         }
+    }
+
+    fn construir_stop(transcript: Option<String>, mensaje: &str, despues_s: i64, minimo: u64) -> Option<Construido> {
+        let leer = move |_: &str| transcript.clone();
+        let c = Contexto { ahora_ms: T0 + despues_s * 1000, min_turno_segundos: minimo, ..ctx(&leer) };
+        construir(&base(json!({ "hook_event_name": "Stop", "last_assistant_message": mensaje, "transcript_path": "t.jsonl" })), &c)
+    }
+
+    #[test]
+    fn construir_devuelve_el_turno_corto_suprimido_y_el_largo_no() {
+        let t = Some(pedido("2026-11-30T14:03:12Z"));
+        let corto = construir_stop(t.clone(), "Listo.", 5, 30).unwrap();
+        assert_eq!((corto.suprimido, corto.inicio_ms, corto.aviso.duracion_segundos), (true, Some(T0), Some(5)));
+        let largo = construir_stop(t.clone(), "Listo.", 252, 30).unwrap();
+        assert_eq!((largo.suprimido, largo.inicio_ms), (false, Some(T0)));
+        let pregunta = construir_stop(t, "¿Sigo?", 2, 30).unwrap();
+        assert_eq!((pregunta.suprimido, pregunta.inicio_ms), (false, Some(T0)));
+    }
+
+    #[test]
+    fn construir_sin_transcript_no_suprime_y_no_sabe_el_inicio() {
+        for t in [None, Some(String::new()), Some("{roto".to_string())] {
+            let c = construir_stop(t, "Listo.", 5, 30).unwrap();
+            assert_eq!((c.suprimido, c.inicio_ms), (false, None));
+        }
+        let e = base(json!({ "hook_event_name": "Notification", "notification_type": "idle_prompt" }));
+        assert!(construir(&e, &ctx(&sin_archivo)).is_none());
     }
 
     #[test]
