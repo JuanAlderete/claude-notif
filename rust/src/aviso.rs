@@ -23,6 +23,15 @@ impl Estado {
     }
 }
 
+/// Cómo terminó el turno de un Stop. Pregunta le gana a Fallo, y Fallo a Ok.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Resultado {
+    Ok,
+    Pregunta,
+    Fallo,
+}
+
 /// Un id de sesión que se puede poner en una URL o una línea de comandos sin escapar nada.
 pub fn sesion_valida(s: &str) -> bool {
     !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
@@ -46,14 +55,34 @@ pub struct Aviso {
     /// Cuánto tardó el turno que terminó (solo en "Terminó", y solo si se pudo calcular).
     #[serde(default)]
     pub duracion_segundos: Option<u64>,
+    /// Cómo terminó el turno (solo en un Stop, y solo si se pudo leer el transcript).
+    #[serde(default)]
+    pub resultado: Option<Resultado>,
+    /// Archivos distintos que el turno editó (solo en un Stop, y solo si se pudo leer el transcript).
+    #[serde(default)]
+    pub archivos: Option<u32>,
 }
 
 impl Aviso {
     /// El estado como se lee en la tarjeta: "Terminó en 4m 12s" si se sabe cuánto tardó.
     pub fn texto_estado(&self) -> String {
-        match (&self.estado, self.duracion_segundos) {
+        let base = match (&self.estado, self.duracion_segundos) {
             (Estado::Termino, Some(s)) => format!("{} en {}", self.estado.texto(), turno::formatear(s)),
             _ => self.estado.texto().to_string(),
+        };
+        match self.archivos {
+            Some(1) => format!("{base} · 1 archivo"),
+            Some(n) if n > 1 => format!("{base} · {n} archivos"),
+            _ => base,
+        }
+    }
+
+    /// Marca del resultado para texto plano (el toast).
+    pub fn marca_texto(&self) -> &'static str {
+        match self.resultado {
+            Some(Resultado::Fallo) => "✗ ",
+            Some(Resultado::Ok) => "✓ ",
+            _ => "",
         }
     }
 }
@@ -75,7 +104,7 @@ const MAX_RESUMEN: usize = 330; // ~6 líneas de la tarjeta
 pub fn construir_aviso(entrada: &Value, ctx: &Contexto) -> Option<Aviso> {
     let cwd = entrada.get("cwd")?.as_str()?;
     let texto_de = |k: &str| entrada.get(k).and_then(Value::as_str).unwrap_or("").to_string();
-    let mut duracion = None;
+    let (mut duracion, mut resultado, mut archivos) = (None, None, None);
     let (estado, texto) = match entrada.get("hook_event_name").and_then(Value::as_str)? {
         "Stop" => {
             let transcript = entrada.get("transcript_path").and_then(Value::as_str).and_then(|r| (ctx.leer_archivo)(r));
@@ -83,7 +112,10 @@ pub fn construir_aviso(entrada: &Value, ctx: &Contexto) -> Option<Aviso> {
             if t.is_empty() {
                 t = transcript.as_deref().map(ultimo_texto_del_transcript).unwrap_or_default();
             }
+            let resumen = transcript.as_deref().and_then(turno::resumen_del_turno);
+            archivos = resumen.as_ref().map(|r| u32::try_from(r.archivos).unwrap_or(u32::MAX));
             if termina_en_pregunta(&t) {
+                resultado = resumen.map(|_| Resultado::Pregunta);
                 (Estado::Pregunta, t)
             } else {
                 // Duración desconocida (transcript ausente o raro): se avisa igual, sin mostrarla.
@@ -91,6 +123,7 @@ pub fn construir_aviso(entrada: &Value, ctx: &Contexto) -> Option<Aviso> {
                 if duracion.is_some_and(|s| s < ctx.min_turno_segundos) {
                     return None;
                 }
+                resultado = resumen.map(|r| if r.fallo { Resultado::Fallo } else { Resultado::Ok });
                 (Estado::Termino, t)
             }
         }
@@ -116,6 +149,8 @@ pub fn construir_aviso(entrada: &Value, ctx: &Contexto) -> Option<Aviso> {
         worktree,
         origen: ctx.origen.clone(),
         duracion_segundos: duracion,
+        resultado,
+        archivos,
     })
 }
 
@@ -585,5 +620,106 @@ mod tests {
         assert_eq!(stop("ok").texto_estado(), "Terminó");
         let p = Aviso { estado: Estado::Pregunta, duracion_segundos: Some(90), ..stop("ok") };
         assert_eq!(p.texto_estado(), "Te hizo una pregunta"); // la duración solo se muestra en "Terminó"
+    }
+
+    // --- resultado del turno y archivos tocados ---
+
+    fn uso(nombre: &str, ruta: &str) -> String {
+        json!({ "type": "assistant", "message": { "content": [{ "type": "tool_use", "name": nombre, "input": { "file_path": ruta } }] } }).to_string()
+    }
+    fn res(error: bool) -> String {
+        json!({ "type": "user", "message": { "content": [{ "type": "tool_result", "is_error": error }] } }).to_string()
+    }
+    fn stop_de(lineas: &[String], mensaje: &str) -> Aviso {
+        let mut t = vec![pedido("2026-11-30T14:03:12Z")];
+        t.extend_from_slice(lineas);
+        stop_con_transcript(Some(t.join("\n")), mensaje, 252, 30).unwrap()
+    }
+
+    #[test]
+    fn un_turno_que_termina_bien_tiene_resultado_ok_y_cuenta_archivos() {
+        let a = stop_de(&[uso("Edit", "/r/a.rs"), res(false), uso("Write", "/r/b.rs"), res(false)], "Listo.");
+        assert_eq!((a.resultado, a.archivos), (Some(Resultado::Ok), Some(2)));
+        assert_eq!(a.texto_estado(), "Terminó en 4m 12s · 2 archivos");
+    }
+
+    #[test]
+    fn un_turno_sin_herramientas_es_ok_y_sin_sufijo_de_archivos() {
+        let a = stop_de(&[], "Listo.");
+        assert_eq!((a.resultado, a.archivos), (Some(Resultado::Ok), Some(0)));
+        assert_eq!(a.texto_estado(), "Terminó en 4m 12s");
+    }
+
+    #[test]
+    fn si_el_ultimo_resultado_es_error_el_turno_fallo() {
+        let a = stop_de(&[uso("Edit", "/r/a.rs"), res(false), uso("Bash", "x"), res(true)], "No pude.");
+        assert_eq!(a.resultado, Some(Resultado::Fallo));
+        let recuperado = stop_de(&[uso("Bash", "x"), res(true), uso("Bash", "x"), res(false)], "Listo.");
+        assert_eq!(recuperado.resultado, Some(Resultado::Ok));
+    }
+
+    #[test]
+    fn la_pregunta_le_gana_al_fallo_y_al_ok() {
+        for lineas in [vec![uso("Bash", "x"), res(true)], vec![uso("Edit", "/r/a.rs"), res(false)], vec![]] {
+            let a = stop_de(&lineas, "¿Sigo?");
+            assert_eq!((a.estado, a.resultado), (Estado::Pregunta, Some(Resultado::Pregunta)));
+        }
+        let con_archivos = stop_de(&[uso("Edit", "/r/a.rs"), res(false)], "¿Sigo?");
+        assert_eq!(con_archivos.texto_estado(), "Te hizo una pregunta · 1 archivo");
+    }
+
+    #[test]
+    fn un_archivo_va_en_singular() {
+        assert_eq!(stop_de(&[uso("Edit", "/r/a.rs"), uso("Edit", "/r/a.rs")], "Listo.").texto_estado(), "Terminó en 4m 12s · 1 archivo");
+    }
+
+    #[test]
+    fn sin_duracion_el_sufijo_de_archivos_igual_se_muestra() {
+        let a = Aviso { duracion_segundos: None, archivos: Some(3), ..stop("ok") };
+        assert_eq!(a.texto_estado(), "Terminó · 3 archivos");
+    }
+
+    #[test]
+    fn un_transcript_ilegible_o_sin_pedido_no_da_resultado_ni_archivos() {
+        let sin_pedido = json!({ "type": "assistant", "message": { "content": [] } }).to_string();
+        for transcript in [None, Some(String::new()), Some("{roto".to_string()), Some(sin_pedido)] {
+            let a = stop_con_transcript(transcript.clone(), "Listo.", 252, 30).map_or_else(|| stop("Listo."), |a| a);
+            assert_eq!((a.resultado, a.archivos), (None, None), "{transcript:?}");
+            assert_eq!(a.texto_estado().contains("archivo"), false);
+        }
+        let c = Contexto { ahora_ms: T0 + 1000, min_turno_segundos: 0, ..ctx(&sin_archivo) };
+        let a = construir_aviso(&base(json!({ "hook_event_name": "Stop", "last_assistant_message": "Listo." })), &c).unwrap();
+        assert_eq!((a.resultado, a.archivos), (None, None));
+    }
+
+    #[test]
+    fn las_notificaciones_no_llevan_resultado_ni_archivos() {
+        let leer = |_: &str| Some([pedido("2026-11-30T14:03:12Z"), uso("Edit", "/r/a.rs"), res(true)].join("\n"));
+        let c = Contexto { ahora_ms: T0 + 60_000, ..ctx(&leer) };
+        for tipo in ["permission_prompt", "elicitation_dialog"] {
+            let e = base(json!({ "hook_event_name": "Notification", "notification_type": tipo, "message": "x", "transcript_path": "t.jsonl" }));
+            let a = construir_aviso(&e, &c).unwrap();
+            assert_eq!((a.resultado, a.archivos), (None, None), "{tipo}");
+        }
+    }
+
+    #[test]
+    fn un_aviso_viejo_sin_resultado_ni_archivos_igual_se_lee() {
+        let mut v = serde_json::to_value(stop("ok")).unwrap();
+        let o = v.as_object_mut().unwrap();
+        o.remove("resultado");
+        o.remove("archivos");
+        let leido: Aviso = serde_json::from_value(v).unwrap();
+        assert_eq!((leido.resultado, leido.archivos), (None, None));
+        let con = Aviso { resultado: Some(Resultado::Fallo), archivos: Some(4), ..stop("ok") };
+        let ida_y_vuelta: Aviso = serde_json::from_str(&serde_json::to_string(&con).unwrap()).unwrap();
+        assert_eq!(ida_y_vuelta, con);
+    }
+
+    #[test]
+    fn el_toast_marca_solo_el_fallo_y_el_ok() {
+        for (r, marca) in [(Some(Resultado::Fallo), "✗ "), (Some(Resultado::Ok), "✓ "), (Some(Resultado::Pregunta), ""), (None, "")] {
+            assert_eq!(Aviso { resultado: r, ..stop("ok") }.marca_texto(), marca, "{r:?}");
+        }
     }
 }

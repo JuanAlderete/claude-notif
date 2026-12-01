@@ -19,8 +19,9 @@ fn etiqueta(aviso: &Aviso) -> String {
 pub fn enviar(aviso: &Aviso, uri: &str) {
     let r = (|| -> windows::core::Result<()> {
         let xml = format!(
-            r#"<toast activationType="protocol" launch="{}"><visual><binding template="ToastGeneric"><text>{} · {}</text><text>{}</text></binding></visual><audio silent="true"/></toast>"#,
+            r#"<toast activationType="protocol" launch="{}"><visual><binding template="ToastGeneric"><text>{}{} · {}</text><text>{}</text></binding></visual><audio silent="true"/></toast>"#,
             escapar(uri),
+            aviso.marca_texto(),
             escapar(&aviso.proyecto),
             escapar(&aviso.texto_estado()),
             escapar(&aviso.resumen)
