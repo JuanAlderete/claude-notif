@@ -374,7 +374,8 @@ export function crearManejador(deps: Dependencias): Manejador {
       const { info, completa } = await infoDe(interp.sesion)
       // sin datos completos no se sabe si es un subagente: el aviso de turno se calla (permisos y preguntas sí avisan)
       if (interp.tipo === "turno" && (!completa || info.padre)) return
-      if (cerrado || desde !== epoca) return
+      // la época solo invalida permisos (su respuesta depende del stream); un aviso de turno o pregunta no se pierde
+      if (cerrado || (interp.tipo === "permiso" && desde !== epoca)) return
       const payload = armarPayload(interp, info, { pid: deps.pid, directorioPlugin: deps.directorioPlugin })
       if (!payload) return
       if (interp.tipo === "permiso") await atenderPermiso(interp, payload, desde)

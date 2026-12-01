@@ -370,6 +370,22 @@ test("permiso: cancelarPendientes mientras se consulta la sesión => no se lanza
   assert.equal(envios.length, 0)
 })
 
+test("una reconexión mientras se consulta la sesión no pierde avisos de pregunta ni de turno", async () => {
+  for (const evento of [
+    ev("form.created", { form: { id: "f", sessionID: "ses_q", title: "Q", metadata: { kind: "question" }, fields: [{ key: "q", description: "¿A o B?" }] } }),
+    ev("session.execution.failed", { sessionID: "ses_q", error: { type: "x", message: "y" } }),
+  ]) {
+    let liberar: (v: any) => void = () => {}
+    const { manejar, envios } = armar({ obtener: () => new Promise((r) => (liberar = r)) })
+    const p = manejar(evento)
+    manejar.cancelarPendientes()
+    liberar({ directorio: "d" })
+    await p
+    assert.equal(envios.length, 1)
+    assert.equal(envios[0].esperar, false)
+  }
+})
+
 test("permiso: cerrar (abort del plugin) cancela pendientes, no responde y deja de aceptar permisos", async () => {
   const { manejar, envios, respuestas } = armar()
   const p = manejar(pedido("per_c1"))
