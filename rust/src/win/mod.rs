@@ -28,6 +28,33 @@ pub fn ruta_preferencias() -> Option<PathBuf> {
     Some(PathBuf::from(std::env::var_os("APPDATA")?).join("claude-notif").join("ajustes.json"))
 }
 
+/// Ruta de `%LOCALAPPDATA%\claude-notif\registro.jsonl`; None si Windows no define LOCALAPPDATA.
+pub fn ruta_registro() -> Option<PathBuf> {
+    Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("claude-notif").join("registro.jsonl"))
+}
+
+/// Minutos que la hora local se adelanta (o atrasa, si es negativo) respecto de UTC, con el horario de verano de ahora.
+/// Si Windows no lo dice, 0 (se lee como UTC).
+pub fn offset_local_minutos() -> i64 {
+    use windows::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
+    // Los códigos que devuelve GetTimeZoneInformation: 0 sin horario de verano, 1 estándar, 2 verano.
+    let mut zona = TIME_ZONE_INFORMATION::default();
+    let sesgo = match unsafe { GetTimeZoneInformation(&mut zona) } {
+        2 => zona.Bias + zona.DaylightBias,
+        0 | 1 => zona.Bias + zona.StandardBias,
+        _ => return 0,
+    };
+    -i64::from(sesgo)
+}
+
+/// Un exe sin consola imprime en la del proceso que lo lanzó (cmd, PowerShell), si la hay.
+pub fn adjuntar_consola() {
+    use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+    unsafe {
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
 pub fn hora_local() -> (u32, u32) {
     let t: SYSTEMTIME = unsafe { GetLocalTime() };
     (t.wHour as u32, t.wMinute as u32)

@@ -17,6 +17,8 @@ mod hook;
 mod no_molestar;
 mod pendientes;
 mod pila;
+mod registro;
+mod resumen;
 mod preferencias;
 mod servidor;
 mod turno;
@@ -33,7 +35,9 @@ fn serializar_y_guardar(aviso: &aviso::Aviso) -> Option<Vec<u8>> {
     Some(datos)
 }
 
-struct PuertosReales;
+struct PuertosReales {
+    registro_dias: u64,
+}
 
 impl hook::Puertos for PuertosReales {
     fn guardar_diagnostico(&self, crudo: &str) {
@@ -51,6 +55,12 @@ impl hook::Puertos for PuertosReales {
     }
     fn ahora_ms(&self) -> u64 {
         ahora_monotono_ms()
+    }
+    fn registrar(&self, evento: &registro::Evento) {
+        let Some(ruta) = win::ruta_registro() else { return };
+        if let Err(e) = registro::anexar(&ruta, evento, evento.ts, self.registro_dias) {
+            win::registrar_error("registro", e);
+        }
     }
     fn esperar_pedido(&self, pedido: &permiso::Pedido, plazo: &permiso::Plazo) -> permiso::Decision {
         let Ok(datos) = serde_json::to_vec(&permiso::Espera { esperar: pedido.id }) else { return permiso::Decision::SinDecision };
@@ -83,6 +93,11 @@ impl hook::Puertos for PuertosReales {
     }
 }
 
+/// Ahora, en milisegundos desde 1970 (UTC); 0 si el reloj está antes de 1970.
+fn ahora_epoch_ms() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok().and_then(|d| i64::try_from(d.as_millis()).ok()).unwrap_or(0)
+}
+
 /// Milisegundos desde que arrancó el hook (reloj monótono): mide el tope total de espera.
 fn ahora_monotono_ms() -> u64 {
     static INICIO: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
@@ -103,11 +118,7 @@ fn correr_hook() {
     let entrypoint = std::env::var("CLAUDE_CODE_ENTRYPOINT").ok();
     let origen = win::ventana::localizar(entrypoint.as_deref());
     let prefs = preferencias::cargar(&|| std::fs::read_to_string(win::ruta_preferencias()?).ok());
-    let ahora_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()
-        .and_then(|d| i64::try_from(d.as_millis()).ok())
-        .unwrap_or(0);
+    let ahora_ms = ahora_epoch_ms();
     let ctx = aviso::Contexto {
         entrypoint: entrypoint.as_deref(),
         hora: win::hora_local(),
@@ -119,13 +130,26 @@ fn correr_hook() {
         id_pedido: nuevo_id_pedido(),
     };
     // Un permiso decidido desde la tarjeta se contesta por stdout; sin decisión no se imprime nada.
-    if let hook::Resultado::Decidido(d) = hook::procesar(&crudo, &ctx, &PuertosReales) {
+    if let hook::Resultado::Decidido(d) = hook::procesar(&crudo, &ctx, &PuertosReales { registro_dias: prefs.registro_dias }) {
         if let Some(salida) = d.salida_hook() {
             let mut out = std::io::stdout();
             let _ = out.write_all(salida.as_bytes());
             let _ = out.flush();
         }
     }
+}
+
+/// `claude-notif resumen [--dias N]`: imprime en la consola desde la que se lo llamó. Devuelve el código de salida.
+fn correr_resumen(args: &[String]) -> i32 {
+    win::adjuntar_consola();
+    let Ok(dias) = resumen::dias_de_args(args) else {
+        eprintln!("{}", resumen::USO);
+        return 1;
+    };
+    let contenido = win::ruta_registro().and_then(|r| std::fs::read(r).ok()).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+    let desde = resumen::inicio_de_ventana(ahora_epoch_ms(), win::offset_local_minutos(), dias);
+    print!("{}", resumen::mostrar(&resumen::resumir(&registro::leer(&contenido), desde), dias));
+    0
 }
 
 fn main() {
@@ -138,6 +162,7 @@ fn main() {
             }
         }
         Some("instalar") => std::process::exit(win::instalar::instalar()),
+        Some("resumen") => std::process::exit(correr_resumen(&args[2..])),
         // Por defecto (y con "hook"): lo llama Claude Code. Siempre sale con 0 para no frenarlo.
         _ => correr_hook(),
     }

@@ -2,7 +2,6 @@
 //! notificaciones y protocolo claude-notif:// en HKCU (sin admin), e ícono junto al exe.
 
 use crate::ajustes::agregar_hooks;
-use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
 use windows::Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey, RegCreateKeyExW, RegSetValueExW};
 use windows::core::PCWSTR;
 
@@ -59,9 +58,7 @@ fn pasos() -> Result<Vec<String>, String> {
 }
 
 pub fn instalar() -> i32 {
-    unsafe {
-        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
-    }
+    super::adjuntar_consola();
     match pasos() {
         Ok(hecho) => {
             for h in hecho {
