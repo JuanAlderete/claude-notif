@@ -314,11 +314,9 @@ pub fn ubicar(cwd: &str) -> (String, String, String) {
     const MARCA: &str = "/.claude/worktrees/";
     let normal = cwd.replace('\\', "/");
     if let Some(p) = normal.find(MARCA) {
-        let raiz = &cwd[..p]; // mismas posiciones: '\\' y '/' ocupan un byte
-        let repo = ultimo_segmento(raiz);
-        let worktree = normal[p + MARCA.len()..].split('/').next().unwrap_or("");
-        if !repo.is_empty() && !repo.ends_with(':') && !worktree.is_empty() {
-            return (repo.to_string(), raiz.to_string(), worktree.to_string());
+        // mismas posiciones: '\\' y '/' ocupan un byte
+        if let Some(u) = ubicacion_de_worktree(&cwd[..p], &normal[p + MARCA.len()..]) {
+            return u;
         }
     }
     (ultimo_segmento(cwd).to_string(), cwd.to_string(), String::new())
@@ -362,10 +360,15 @@ fn worktree_de_gitdir(contenido: &str, dir: &str) -> Option<(String, String, Str
         return None;
     }
     let p = absoluta.to_ascii_lowercase().find(MARCA)?; // ASCII: mismas posiciones que el original
-    let nombre = absoluta[p + MARCA.len()..].split('/').next().filter(|n| !n.is_empty())?;
-    let raiz = &absoluta[..p];
+    ubicacion_de_worktree(&absoluta[..p], &absoluta[p + MARCA.len()..])
+}
+
+/// La regla única de qué es un worktree válido, para las dos marcas (`.claude/worktrees/` y `.git/worktrees/`):
+/// `(repo, raíz del repo, nombre)`. Ni el repo ni el nombre pueden faltar, y la raíz no puede ser una unidad sola.
+fn ubicacion_de_worktree(raiz: &str, resto: &str) -> Option<(String, String, String)> {
     let repo = ultimo_segmento(raiz);
-    if repo.is_empty() || repo.ends_with(':') {
+    let nombre = resto.split('/').next().unwrap_or("");
+    if repo.is_empty() || repo.ends_with(':') || nombre.is_empty() {
         return None;
     }
     Some((repo.to_string(), raiz.to_string(), nombre.to_string()))
