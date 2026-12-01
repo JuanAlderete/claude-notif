@@ -324,8 +324,9 @@ pub fn ubicar(cwd: &str) -> (String, String, String) {
 
 /// Como `ubicar`, pero además reconoce un worktree de git que vive fuera de `.claude/worktrees`: un `.git` que es un
 /// ARCHIVO con `gitdir: <repo>/.git/worktrees/<nombre>` lo ubica en el repo principal. Sube desde el cwd por las carpetas
-/// padre hasta la raíz de la unidad, con una lectura (`leer`, inyectada) por nivel. El worktree se nombra con el `<nombre>`
-/// del gitdir. Submódulos, `.git` carpeta, contenido roto o rutas de red caen al resultado de `ubicar`.
+/// padre hasta la raíz de la unidad, con hasta dos lecturas (`leer`, inyectada) por nivel: `.git` y `.git/HEAD`. El
+/// worktree se nombra con su carpeta. Un `.git` carpeta (repo común) corta la subida; submódulos, contenido roto o
+/// rutas de red caen al resultado de `ubicar`.
 /// Con la marca `.claude/worktrees` no lee nada.
 pub fn ubicar_con(cwd: &str, leer: &dyn Fn(&str) -> Option<String>) -> (String, String, String) {
     let base = ubicar(cwd);
@@ -338,6 +339,11 @@ pub fn ubicar_con(cwd: &str, leer: &dyn Fn(&str) -> Option<String>) -> (String, 
     while !dir.is_empty() && !dir.ends_with(':') {
         if let Some(contenido) = leer(&format!("{dir}/.git")) {
             return worktree_de_gitdir(&contenido, dir).unwrap_or(base);
+        }
+        // Un `.git` CARPETA (repo común) lee None igual que uno ausente: su HEAD lo delata, y la subida termina acá
+        // para no atribuirle el chat a un worktree de más arriba.
+        if leer(&format!("{dir}/.git/HEAD")).is_some() {
+            return base;
         }
         match dir.rfind('/') {
             Some(p) => dir = &dir[..p],
@@ -360,7 +366,9 @@ fn worktree_de_gitdir(contenido: &str, dir: &str) -> Option<(String, String, Str
         return None;
     }
     let p = absoluta.to_ascii_lowercase().find(MARCA)?; // ASCII: mismas posiciones que el original
-    ubicacion_de_worktree(&absoluta[..p], &absoluta[p + MARCA.len()..])
+    // El worktree se nombra con su carpeta (lo que muestra el título de VS Code), no con el nombre interno del gitdir:
+    // git lo sufija ante un choque y `git worktree move` no lo cambia. El interno sólo tiene que existir.
+    ubicacion_de_worktree(&absoluta[..p], &absoluta[p + MARCA.len()..]).map(|(repo, raiz, _)| (repo, raiz, ultimo_segmento(dir).to_string()))
 }
 
 /// La regla única de qué es un worktree válido, para las dos marcas (`.claude/worktrees/` y `.git/worktrees/`):
@@ -1074,14 +1082,41 @@ rm -rf ~" })));
         let ll = RefCell::new(vec![]);
         let l = lector(vec![("E:/tmp/diseno-sistema/.git", GITDIR)], &ll);
         assert_eq!(ubicar_con(r"E:\tmp\diseno-sistema\src\app", &l), esperado());
-        assert_eq!(ll.borrow().len(), 3, "una lectura por nivel: {:?}", ll.borrow());
+        // Por nivel sin `.git` archivo: `.git` y `.git/HEAD` (para no saltar por encima de un repo común).
+        assert_eq!(ll.borrow().len(), 5, "dos lecturas por nivel vacío: {:?}", ll.borrow());
+    }
+
+    #[test]
+    fn un_repo_comun_anidado_en_un_worktree_no_sube_al_de_afuera() {
+        // `vendor/lib` es un clon con su `.git` CARPETA (se ve por su HEAD) dentro del worktree `wt`.
+        let afuera = ("E:/tmp/wt/.git", "gitdir: E:/r/principal/.git/worktrees/wt");
+        for (cwd, head) in [("E:/tmp/wt/vendor/lib", "E:/tmp/wt/vendor/lib/.git/HEAD"), ("E:/tmp/wt/vendor/lib/src", "E:/tmp/wt/vendor/lib/.git/HEAD")] {
+            for contenido in ["ref: refs/heads/main\n", ""] {
+                let ll = RefCell::new(vec![]);
+                let l = lector(vec![afuera, (head, contenido)], &ll);
+                assert_eq!(ubicar_con(cwd, &l), ubicar(cwd), "{cwd} / {contenido:?}");
+                assert!(!ll.borrow().iter().any(|r| r == "E:/tmp/wt/.git"), "subió de más: {:?}", ll.borrow());
+            }
+        }
+    }
+
+    #[test]
+    fn el_worktree_se_nombra_con_su_carpeta_y_no_con_el_nombre_interno() {
+        // git sufija el nombre interno ante un choque, y `git worktree move` no lo cambia: el título de VS Code
+        // muestra la carpeta.
+        let ll = RefCell::new(vec![]);
+        let l = lector(vec![("E:/tmp/diseno-sistema-2/.git", "gitdir: E:/r/principal/.git/worktrees/diseno-sistema1")], &ll);
+        assert_eq!(ubicar_con("E:/tmp/diseno-sistema-2", &l), ("principal".into(), "E:/r/principal".into(), "diseno-sistema-2".into()));
+        let ll2 = RefCell::new(vec![]);
+        let l2 = lector(vec![("E:/tmp/movido/.git", "gitdir: E:/r/principal/.git/worktrees/viejo")], &ll2);
+        assert_eq!(ubicar_con(r"E:\tmp\movido\src", &l2), ("principal".into(), "E:/r/principal".into(), "movido".into()));
     }
 
     #[test]
     fn gitdir_con_barras_invertidas_y_mayusculas_distintas() {
         let ll = RefCell::new(vec![]);
         let l = lector(vec![("E:/tmp/x/.git", r"gitdir: E:\Users\Muli\pan-comido-mvp\.GIT\Worktrees\diseno-sistema")], &ll);
-        assert_eq!(ubicar_con("E:/tmp/x", &l), ("pan-comido-mvp".into(), "E:/Users/Muli/pan-comido-mvp".into(), "diseno-sistema".into()));
+        assert_eq!(ubicar_con("E:/tmp/x", &l), ("pan-comido-mvp".into(), "E:/Users/Muli/pan-comido-mvp".into(), "x".into()));
     }
 
     #[test]
@@ -1146,7 +1181,7 @@ rm -rf ~" })));
         let l = lector(vec![], &ll);
         assert_eq!(ubicar_con(r"C:\", &l), ubicar(r"C:\"));
         assert_eq!(ubicar_con(r"C:\a\b", &l), ubicar(r"C:\a\b"));
-        assert!(ll.borrow().len() <= 3, "{:?}", ll.borrow());
+        assert!(ll.borrow().len() <= 4, "{:?}", ll.borrow());
     }
 
     #[test]
