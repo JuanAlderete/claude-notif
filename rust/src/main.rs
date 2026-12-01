@@ -116,7 +116,7 @@ fn correr_hook() {
     let mut crudo = String::new();
     let _ = std::io::stdin().read_to_string(&mut crudo);
     let leer = |ruta: &str| std::fs::read_to_string(ruta).ok();
-    // Solo un payload de opencode paga el parseo extra; el de Claude Code se descarta con un `contains`.
+    // Solo un payload de opencode paga el parseo extra; el de Claude Code se descarta con un `contains` de la clave `agente`.
     let foco_opencode = opencode::foco_de(&crudo);
     // opencode no tiene modo VS Code: el entorno de un Claude Code que lo haya lanzado no cuenta.
     let entrypoint = if foco_opencode.is_some() { None } else { std::env::var("CLAUDE_CODE_ENTRYPOINT").ok() };

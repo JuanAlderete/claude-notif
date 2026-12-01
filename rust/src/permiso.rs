@@ -88,10 +88,15 @@ impl Decision {
 }
 
 /// ¿Un texto de acción se puede mostrar entero? No si tiene saltos de línea de cualquier tipo (al colapsarlos se
-/// esconde la estructura) ni si es más largo de lo que se conserva.
+/// esconde la estructura), ni con caracteres de control, invisibles o de dirección (lo que se ve no sería lo que
+/// corre), ni si es más largo de lo que se conserva.
 pub fn texto_completo(texto: &str) -> bool {
-    let salto = |c: char| c.is_whitespace() && c != ' ' && c != '\t';
-    !texto.contains(salto) && texto.chars().count() <= MAX_ACCION
+    let oculto = |c: char| {
+        (c.is_whitespace() && c != ' ' && c != '\t')
+            || (c.is_control() && c != '\t')
+            || matches!(c, '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206f}' | '\u{feff}')
+    };
+    !texto.contains(oculto) && texto.chars().count() <= MAX_ACCION
 }
 
 /// La acción de un permiso que ya viene como texto (opencode), en una línea; sin texto, el nombre de la herramienta.
@@ -557,6 +562,18 @@ segunda" });
         }
         for mal in ["a\nb", "a\r\nb", "a\u{2028}b", "a\u{85}b", &"a".repeat(2001)] {
             assert!(!texto_completo(mal), "{mal:?}");
+        }
+    }
+
+    #[test]
+    fn un_texto_con_caracteres_invisibles_o_bidi_no_es_completo() {
+        let malos = ["\u{0}", "\u{1b}", "\u{7f}", "\u{9f}", "\u{ad}", "\u{61c}", "\u{180e}", "\u{200b}", "\u{200d}", "\u{200f}", "\u{202a}", "\u{202e}", "\u{2060}", "\u{2064}", "\u{2066}", "\u{2069}", "\u{206f}", "\u{feff}"];
+        for c in malos {
+            let t = format!("ls {c}-la");
+            assert!(!texto_completo(&t), "{t:?}");
+        }
+        for ok in ["cat ñandú.txt", "echo á é ü", "git commit -m \"🚀 listo\"", "a b\tc"] {
+            assert!(texto_completo(ok), "{ok:?}");
         }
     }
 

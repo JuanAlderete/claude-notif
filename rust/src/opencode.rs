@@ -24,8 +24,13 @@ use crate::aviso::{self, Agente, Aviso, Construido, Contexto, Estado, Resultado}
 use crate::permiso;
 use serde_json::Value;
 
-/// Permisos de opencode cuyo texto deja afuera lo que de verdad se hace (subagente, descarga): no se ven enteros.
-const SIN_PROMPT_VISIBLE: [&str; 2] = ["task", "webfetch"];
+/// Permisos de opencode cuyo texto de acción es todo el efecto (comando o ruta). Cualquier otro tipo (task,
+/// webfetch, external_directory, herramientas MCP...) no se ve entero: la tarjeta se muestra sin Permitir.
+const CON_PROMPT_VISIBLE: [&str; 7] = ["bash", "edit", "write", "read", "list", "glob", "grep"];
+
+fn prompt_visible(herramienta: &str) -> bool {
+    CON_PROMPT_VISIBLE.iter().any(|h| h.eq_ignore_ascii_case(herramienta))
+}
 
 pub fn es_opencode(entrada: &Value) -> bool {
     entrada.get("agente").and_then(Value::as_str) == Some("opencode")
@@ -34,7 +39,7 @@ pub fn es_opencode(entrada: &Value) -> bool {
 /// Para el foco: None si el payload no es de opencode; Some(pid) si lo es (pid None si falta o no sirve).
 /// Un payload de Claude Code se descarta con un `contains`, sin parsearlo.
 pub fn foco_de(crudo: &str) -> Option<Option<u32>> {
-    if !crudo.contains("opencode") {
+    if !crudo.contains("\"agente\"") {
         return None;
     }
     let entrada: Value = serde_json::from_str(crudo).ok()?;
@@ -70,7 +75,7 @@ pub fn construir(entrada: &Value, ctx: &Contexto) -> Option<Construido> {
         "permiso" => {
             herramienta = texto("herramienta");
             let accion = permiso::accion_de_texto(herramienta, texto("accion"));
-            let completa = !SIN_PROMPT_VISIBLE.contains(&herramienta) && permiso::texto_completo(texto("accion")) && accion.chars().count() <= aviso::MAX_RESUMEN;
+            let completa = prompt_visible(herramienta) && !texto("accion").trim().is_empty() && permiso::texto_completo(texto("accion")) && accion.chars().count() <= aviso::MAX_RESUMEN;
             pedido = Some(permiso::pedido_para(herramienta, ctx.id_pedido, ctx.permiso_espera_segundos, completa));
             (Estado::Permiso, None, accion)
         }
@@ -256,6 +261,26 @@ mod tests {
     }
 
     #[test]
+    fn un_permiso_sin_accion_visible_no_ofrece_permitir() {
+        let completa = |extra: Value| aviso(extra).pedido.map(|p| (p.botones, p.completa));
+        for accion in [json!(""), json!("   "), json!("\t"), json!(7), json!(null), json!(["ls"])] {
+            let r = completa(json!({ "evento": "permiso", "herramienta": "bash", "accion": accion.clone() }));
+            assert_eq!(r, Some((true, false)), "{accion}");
+        }
+        assert_eq!(completa(json!({ "evento": "permiso", "herramienta": "bash" })), Some((true, false)), "sin accion");
+    }
+
+    #[test]
+    fn solo_los_permisos_conocidos_se_ven_enteros() {
+        for h in ["bash", "edit", "write", "read", "list", "glob", "grep", "Bash", "EDIT", "Grep"] {
+            assert_eq!(permiso(h, "algo").pedido.map(|p| p.completa), Some(true), "{h}");
+        }
+        for h in ["task", "webfetch", "Task", "WebFetch", "external_directory", "doom_loop", "mcp_x_tool", ""] {
+            assert_eq!(permiso(h, "algo").pedido.map(|p| p.completa), Some(false), "{h:?}");
+        }
+    }
+
+    #[test]
     fn un_permiso_sin_herramienta_o_con_la_espera_en_cero_no_lleva_botones() {
         let a = aviso(json!({ "evento": "permiso", "accion": "ls" }));
         assert_eq!((a.estado, a.herramienta.as_str(), a.pedido.map(|p| p.botones)), (Estado::Permiso, "", Some(false)));
@@ -349,6 +374,9 @@ mod tests {
         assert_eq!(foco_de(r#"{"hook_event_name":"Stop","cwd":"C:/r","pid":99}"#), None);
         assert_eq!(foco_de(r#"{"agente":"claude","pid":99}"#), None);
         assert_eq!(foco_de(r#"{"nota":"opencode","pid":99}"#), None);
+        // Un payload de Claude Code que solo menciona opencode (cwd, texto) no llega al segundo parseo.
+        assert_eq!(foco_de(r#"{"hook_event_name":"Stop","cwd":"C:/r/opencode","pid":99}"#), None);
+        assert_eq!(foco_de(r#"{"agente":"opencode","pid":99}"#), Some(Some(99)));
         for roto in ["", "{no", "null", "[\"opencode\"]", "opencode"] {
             assert_eq!(foco_de(roto), None, "{roto:?}");
         }
