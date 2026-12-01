@@ -11,6 +11,7 @@ mod celular;
 mod cola;
 mod color;
 mod foco;
+mod opencode;
 mod origen;
 mod permiso;
 mod hook;
@@ -115,8 +116,11 @@ fn correr_hook() {
     let mut crudo = String::new();
     let _ = std::io::stdin().read_to_string(&mut crudo);
     let leer = |ruta: &str| std::fs::read_to_string(ruta).ok();
-    let entrypoint = std::env::var("CLAUDE_CODE_ENTRYPOINT").ok();
-    let origen = win::ventana::localizar(entrypoint.as_deref());
+    // Solo un payload de opencode paga el parseo extra; el de Claude Code se descarta con un `contains`.
+    let foco_opencode = opencode::foco_de(&crudo);
+    // opencode no tiene modo VS Code: el entorno de un Claude Code que lo haya lanzado no cuenta.
+    let entrypoint = if foco_opencode.is_some() { None } else { std::env::var("CLAUDE_CODE_ENTRYPOINT").ok() };
+    let origen = win::ventana::localizar(entrypoint.as_deref(), foco_opencode.flatten());
     let prefs = preferencias::cargar(&|| std::fs::read_to_string(win::ruta_preferencias()?).ok());
     let ahora_ms = ahora_epoch_ms();
     let ctx = aviso::Contexto {
@@ -130,12 +134,15 @@ fn correr_hook() {
         id_pedido: nuevo_id_pedido(),
     };
     // Un permiso decidido desde la tarjeta se contesta por stdout; sin decisión no se imprime nada.
-    if let hook::Resultado::Decidido(d) = hook::procesar(&crudo, &ctx, &PuertosReales { registro_dias: prefs.registro_dias }) {
-        if let Some(salida) = d.salida_hook() {
-            let mut out = std::io::stdout();
-            let _ = out.write_all(salida.as_bytes());
-            let _ = out.flush();
-        }
+    let salida = match hook::procesar(&crudo, &ctx, &PuertosReales { registro_dias: prefs.registro_dias }) {
+        hook::Resultado::Decidido(d) => d.salida_hook(),
+        hook::Resultado::DecididoOpencode(d) => d.salida_opencode(),
+        _ => None,
+    };
+    if let Some(salida) = salida {
+        let mut out = std::io::stdout();
+        let _ = out.write_all(salida.as_bytes());
+        let _ = out.flush();
     }
 }
 

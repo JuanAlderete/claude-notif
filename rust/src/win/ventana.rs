@@ -1,8 +1,8 @@
 //! Ventanas de terminal: averiguar en cuál corre el chat (lo hace el hook) y traerla al frente (lo hace el clic).
 //! La decisión vive en `origen::elegir`; acá solo se juntan las pistas del sistema.
 
-use crate::origen::{self, Ancestro, Origen};
-use std::collections::{HashMap, HashSet};
+use crate::origen::{self, Origen};
+use std::collections::HashMap;
 use windows::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM};
 use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole, FreeConsole, GetConsoleTitleW, GetConsoleWindow};
 use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS};
@@ -90,25 +90,15 @@ fn consola_del_padre() -> Option<(i64, String)> {
     }
 }
 
-pub fn localizar(entrypoint: Option<&str>) -> Origen {
+/// `desde_pid`: el proceso del agente cuando avisa por su cuenta (opencode); None: se parte del padre del hook.
+pub fn localizar(entrypoint: Option<&str>, desde_pid: Option<u32>) -> Origen {
     if entrypoint == Some("claude-vscode") {
         return Origen::Vscode;
     }
     let consola = consola_del_padre();
     let procs = procesos();
     let ventanas = ventanas_por_proceso();
-    let mut ancestros = vec![];
-    let mut vistos = HashSet::new();
-    let mut pid = unsafe { GetCurrentProcessId() };
-    // Del padre hacia arriba; un pid ya visto o un padre muerto cortan la cadena.
-    while let Some((padre, _)) = procs.get(&pid) {
-        if !vistos.insert(*padre) || ancestros.len() >= 12 {
-            break;
-        }
-        let Some((_, exe)) = procs.get(padre) else { break };
-        ancestros.push(Ancestro { exe: exe.clone(), ventana: ventanas.get(padre).and_then(|v| v.first().copied()) });
-        pid = *padre;
-    }
+    let ancestros = origen::cadena_de_padres(unsafe { GetCurrentProcessId() }, desde_pid, &procs, &ventanas);
     let terminales: Vec<i64> = procs
         .iter()
         .filter(|(_, (_, exe))| exe.eq_ignore_ascii_case("WindowsTerminal.exe"))

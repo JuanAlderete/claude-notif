@@ -1,7 +1,7 @@
 //! Registro diario: `%LOCALAPPDATA%\claude-notif\registro.jsonl`, una línea JSON por evento del hook.
 //! Solo lleva metadatos (hora, sesión, proyecto, tipo, duración, resultado): nunca resúmenes, comandos, rutas ni entradas de herramientas.
 
-use crate::aviso::{Construido, Estado, Resultado};
+use crate::aviso::{Agente, Construido, Estado, Resultado};
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
@@ -25,6 +25,9 @@ pub struct Evento {
     /// true: un turno corto que no avisó (igual es un turno).
     #[serde(default, skip_serializing_if = "es_falso")]
     pub suprimido: bool,
+    /// Quién avisó: "claude-code" u "opencode". Las líneas viejas no lo tienen y son de Claude Code.
+    #[serde(default)]
+    pub agente: Agente,
 }
 
 fn es_falso(b: &bool) -> bool {
@@ -41,6 +44,7 @@ pub fn evento_de(c: &Construido, ts: i64) -> Evento {
         resultado: c.aviso.resultado,
         inicio: c.inicio_ms,
         suprimido: c.suprimido,
+        agente: c.aviso.agente,
     }
 }
 
@@ -107,14 +111,14 @@ fn purgar_si_hace_falta(ruta: &Path, ahora_ms: i64, dias: u64) -> std::io::Resul
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::aviso::{Contexto, construir};
+    use crate::aviso::{Agente, Contexto, construir};
     use crate::origen::Origen;
     use serde_json::{Value, json};
 
     const AHORA: i64 = 1_800_000_000_000;
 
     fn evento(ts: i64) -> Evento {
-        Evento { ts, sesion: "s1".into(), proyecto: "ordenes".into(), evento: Estado::Termino, duracion_s: None, resultado: None, inicio: None, suprimido: false }
+        Evento { ts, sesion: "s1".into(), proyecto: "ordenes".into(), evento: Estado::Termino, duracion_s: None, resultado: None, inicio: None, suprimido: false, agente: Agente::ClaudeCode }
     }
 
     fn carpeta(nombre: &str) -> std::path::PathBuf {
@@ -138,11 +142,12 @@ mod tests {
         let v: Value = serde_json::from_str(&linea(&e)).unwrap();
         let mut claves: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
         claves.sort_unstable();
-        assert_eq!(claves, ["duracion_s", "evento", "inicio", "proyecto", "resultado", "sesion", "suprimido", "ts"]);
+        assert_eq!(claves, ["agente", "duracion_s", "evento", "inicio", "proyecto", "resultado", "sesion", "suprimido", "ts"]);
         assert_eq!((v["evento"].as_str(), v["resultado"].as_str(), v["duracion_s"].as_u64()), (Some("termino"), Some("fallo"), Some(252)));
         // Sin datos opcionales la línea es mínima.
         let v: Value = serde_json::from_str(&linea(&evento(AHORA))).unwrap();
-        assert_eq!(v.as_object().unwrap().len(), 4);
+        assert_eq!(v.as_object().unwrap().len(), 5);
+        assert_eq!(v["agente"].as_str(), Some("claude-code"));
     }
 
     #[test]
@@ -166,6 +171,18 @@ mod tests {
         let otro = construido(json!({"hook_event_name":"Notification","notification_type":"elicitation_dialog","session_id":"s2","cwd":"C:/x/api","message":"?"}));
         let e = evento_de(&otro, AHORA + 1);
         assert_eq!((e.ts, e.sesion.as_str(), e.proyecto.as_str(), e.evento.clone()), (AHORA + 1, "s2", "api", Estado::Pregunta));
+    }
+
+    #[test]
+    fn el_agente_de_opencode_queda_en_la_linea_y_una_linea_vieja_es_de_claude_code() {
+        let oc = construido(json!({"agente":"opencode","evento":"terminado","sesion":"ses_1","cwd":"C:/Repos/ordenes","resumen":"SECRETO-resumen"}));
+        let l = linea(&evento_de(&oc, AHORA));
+        assert!(!l.contains("SECRETO"));
+        let v: Value = serde_json::from_str(&l).unwrap();
+        assert_eq!((v["agente"].as_str(), v["sesion"].as_str(), v["evento"].as_str()), (Some("opencode"), Some("ses_1"), Some("termino")));
+        let vieja = r#"{"ts":5,"sesion":"s","proyecto":"p","evento":"termino"}"#;
+        assert_eq!(leer(vieja)[0].agente, Agente::ClaudeCode);
+        assert_eq!(evento_de(&construido(json!({"hook_event_name":"Stop","session_id":"s","cwd":"C:/x/api","last_assistant_message":"ok"})), AHORA).agente, Agente::ClaudeCode);
     }
 
     #[test]

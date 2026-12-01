@@ -144,7 +144,7 @@ mod tests {
     }
 
     fn ev(sesion: &str, proyecto: &str, tipo: Estado, ts: i64, inicio: Option<i64>) -> Evento {
-        Evento { ts, sesion: sesion.into(), proyecto: proyecto.into(), evento: tipo, duracion_s: None, resultado: None, inicio, suprimido: false }
+        Evento { ts, sesion: sesion.into(), proyecto: proyecto.into(), evento: tipo, duracion_s: None, resultado: None, inicio, suprimido: false, agente: crate::aviso::Agente::ClaudeCode }
     }
 
     #[test]

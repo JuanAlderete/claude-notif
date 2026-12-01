@@ -2,6 +2,7 @@
 //! Lo decide el hook con lo que puede ver de su propio proceso; el popup lo usa para el clic y para el foco.
 
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -20,6 +21,30 @@ pub struct Ancestro {
     pub exe: String,
     /// Ventana principal visible del proceso, si tiene.
     pub ventana: Option<i64>,
+}
+
+/// La cadena de procesos de la que cuelga el hook, del más cercano al más lejano (a lo sumo 12). Parte del padre del
+/// propio hook o, si el agente dio el pid de su proceso (y existe), de ese proceso, que entra en la cadena.
+/// Un pid ya visto o un padre muerto cortan la cadena.
+pub fn cadena_de_padres(propio: u32, dado: Option<u32>, procs: &HashMap<u32, (u32, String)>, ventanas: &HashMap<u32, Vec<i64>>) -> Vec<Ancestro> {
+    let ancestro = |pid: u32, exe: &str| Ancestro { exe: exe.to_string(), ventana: ventanas.get(&pid).and_then(|v| v.first().copied()) };
+    let mut ancestros = vec![];
+    let mut vistos = HashSet::new();
+    let mut pid = propio;
+    if let Some((d, (_, exe))) = dado.filter(|d| *d != 0).and_then(|d| procs.get(&d).map(|p| (d, p))) {
+        vistos.insert(d);
+        ancestros.push(ancestro(d, exe));
+        pid = d;
+    }
+    while let Some((padre, _)) = procs.get(&pid) {
+        if !vistos.insert(*padre) || ancestros.len() >= 12 {
+            break;
+        }
+        let Some((_, exe)) = procs.get(padre) else { break };
+        ancestros.push(ancestro(*padre, exe));
+        pid = *padre;
+    }
+    ancestros
 }
 
 pub fn elegir(entrypoint: Option<&str>, consola: Option<(i64, String)>, ancestros: &[Ancestro], terminales: &[i64]) -> Origen {
@@ -63,6 +88,58 @@ mod tests {
 
     fn a(exe: &str, ventana: Option<i64>) -> Ancestro {
         Ancestro { exe: exe.into(), ventana }
+    }
+
+    type Procesos = HashMap<u32, (u32, String)>;
+    type Ventanas = HashMap<u32, Vec<i64>>;
+
+    fn procs(filas: &[(u32, u32, &str)]) -> Procesos {
+        filas.iter().map(|(p, padre, exe)| (*p, (*padre, exe.to_string()))).collect()
+    }
+    fn exes(c: &[Ancestro]) -> Vec<&str> {
+        c.iter().map(|a| a.exe.as_str()).collect()
+    }
+    fn sin_ventanas() -> Ventanas {
+        HashMap::new()
+    }
+
+    #[test]
+    fn la_cadena_del_hook_parte_de_su_padre() {
+        let ps = procs(&[(1, 0, "explorer.exe"), (2, 1, "WindowsTerminal.exe"), (3, 2, "pwsh.exe"), (4, 3, "claude.exe"), (5, 4, "claude-notif.exe")]);
+        let ventanas: Ventanas = [(2, vec![77, 78])].into();
+        let c = cadena_de_padres(5, None, &ps, &ventanas);
+        assert_eq!(exes(&c), ["claude.exe", "pwsh.exe", "WindowsTerminal.exe", "explorer.exe"]);
+        assert_eq!(c.iter().map(|a| a.ventana).collect::<Vec<_>>(), [None, None, Some(77), None]);
+    }
+
+    #[test]
+    fn con_un_pid_la_cadena_parte_de_ese_proceso_y_lo_incluye() {
+        let ps = procs(&[
+            (1, 0, "explorer.exe"), (2, 1, "WindowsTerminal.exe"), (3, 2, "pwsh.exe"), (4, 3, "opencode.exe"),
+            (9, 8, "otro.exe"), (8, 1, "OtraTerminal.exe"), (5, 9, "claude-notif.exe"),
+        ]);
+        let c = cadena_de_padres(5, Some(4), &ps, &sin_ventanas());
+        assert_eq!(exes(&c), ["opencode.exe", "pwsh.exe", "WindowsTerminal.exe", "explorer.exe"]);
+    }
+
+    #[test]
+    fn un_pid_inexistente_o_cero_vuelve_a_la_cadena_propia() {
+        let ps = procs(&[(1, 0, "explorer.exe"), (2, 1, "pwsh.exe"), (3, 2, "claude-notif.exe")]);
+        for pid in [Some(99), Some(0)] {
+            let c = cadena_de_padres(3, pid, &ps, &sin_ventanas());
+            assert_eq!(exes(&c), ["pwsh.exe", "explorer.exe"], "{pid:?}");
+        }
+    }
+
+    #[test]
+    fn la_cadena_corta_ante_un_ciclo_un_padre_muerto_o_doce_ancestros() {
+        let ciclo = procs(&[(1, 2, "a.exe"), (2, 1, "b.exe"), (3, 1, "claude-notif.exe")]);
+        assert_eq!(exes(&cadena_de_padres(3, None, &ciclo, &sin_ventanas())), ["a.exe", "b.exe"]);
+        let huerfano = procs(&[(3, 50, "claude-notif.exe")]);
+        assert!(cadena_de_padres(3, None, &huerfano, &sin_ventanas()).is_empty());
+        let larga: Procesos = (1..=40).map(|p| (p, (p + 1, format!("p{p}.exe")))).collect();
+        assert_eq!(cadena_de_padres(1, None, &larga, &sin_ventanas()).len(), 12);
+        assert_eq!(cadena_de_padres(1, Some(5), &larga, &sin_ventanas()).len(), 12);
     }
 
     #[test]

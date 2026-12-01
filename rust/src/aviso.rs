@@ -33,6 +33,16 @@ pub enum Resultado {
     Fallo,
 }
 
+/// Qué agente avisó. Un aviso viejo, sin el campo, es de Claude Code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Agente {
+    #[default]
+    #[serde(rename = "claude-code")]
+    ClaudeCode,
+    #[serde(rename = "opencode")]
+    Opencode,
+}
+
 /// Un id de sesión que se puede poner en una URL o una línea de comandos sin escapar nada.
 pub fn sesion_valida(s: &str) -> bool {
     !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
@@ -71,6 +81,9 @@ pub struct Aviso {
     /// Herramienta que pide permiso (solo en un PermissionRequest); sirve para el aviso al celular, nunca su contenido.
     #[serde(default)]
     pub herramienta: String,
+    /// Quién avisó; solo opencode lleva etiqueta en la tarjeta.
+    #[serde(default)]
+    pub agente: Agente,
 }
 
 impl Aviso {
@@ -80,10 +93,14 @@ impl Aviso {
             (Estado::Termino, Some(s)) => format!("{} en {}", self.estado.texto(), turno::formatear(s)),
             _ => self.estado.texto().to_string(),
         };
-        match self.archivos {
+        let con_archivos = match self.archivos {
             Some(1) => format!("{base} · 1 archivo"),
             Some(n) if n > 1 => format!("{base} · {n} archivos"),
             _ => base,
+        };
+        match self.agente {
+            Agente::Opencode => format!("{con_archivos} · opencode"),
+            Agente::ClaudeCode => con_archivos,
         }
     }
 
@@ -113,7 +130,7 @@ pub struct Contexto<'a> {
     pub id_pedido: u64,
 }
 
-const MAX_RESUMEN: usize = 330; // ~6 líneas de la tarjeta
+pub(crate) const MAX_RESUMEN: usize = 330; // ~6 líneas de la tarjeta
 
 /// El aviso de un evento más lo que el registro necesita saber de él.
 pub struct Construido {
@@ -132,6 +149,9 @@ pub fn construir_aviso(entrada: &Value, ctx: &Contexto) -> Option<Aviso> {
 
 /// Como `construir_aviso`, pero un turno corto también vuelve (marcado `suprimido`) para poder registrarlo.
 pub fn construir(entrada: &Value, ctx: &Contexto) -> Option<Construido> {
+    if crate::opencode::es_opencode(entrada) {
+        return crate::opencode::construir(entrada, ctx);
+    }
     let cwd = entrada.get("cwd")?.as_str()?;
     let texto_de = |k: &str| entrada.get(k).and_then(Value::as_str).unwrap_or("").to_string();
     let (mut duracion, mut resultado, mut archivos, mut pedido) = (None, None, None, None);
@@ -200,11 +220,12 @@ pub fn construir(entrada: &Value, ctx: &Contexto) -> Option<Construido> {
         pedido,
         desde_notificacion,
         herramienta: nombre_herramienta,
+        agente: Agente::ClaudeCode,
     };
     Some(Construido { aviso, suprimido, inicio_ms })
 }
 
-fn termina_en_pregunta(texto: &str) -> bool {
+pub(crate) fn termina_en_pregunta(texto: &str) -> bool {
     texto.trim_end_matches(|c: char| c.is_whitespace() || "*_`)\"'»".contains(c)).ends_with('?')
 }
 
@@ -270,7 +291,7 @@ pub(crate) fn limpiar_markdown(texto: &str) -> String {
         .join(" ")
 }
 
-fn recortar(texto: &str) -> String {
+pub(crate) fn recortar(texto: &str) -> String {
     let chars: Vec<char> = texto.chars().collect();
     if chars.len() <= MAX_RESUMEN {
         return texto.to_string();
@@ -303,7 +324,7 @@ pub fn ubicar(cwd: &str) -> (String, String, String) {
     (ultimo_segmento(cwd).to_string(), cwd.to_string(), String::new())
 }
 
-fn iniciales(nombre: &str) -> String {
+pub(crate) fn iniciales(nombre: &str) -> String {
     let palabras: Vec<&str> = nombre.split(|c: char| !c.is_alphabetic()).filter(|p| !p.is_empty()).collect();
     let letras: String = match palabras.as_slice() {
         [] => String::new(),
@@ -923,5 +944,31 @@ rm -rf ~" })));
         let mut v = serde_json::to_value(stop("ok")).unwrap();
         v.as_object_mut().unwrap().remove("herramienta");
         assert_eq!(serde_json::from_value::<Aviso>(v).unwrap().herramienta, "");
+    }
+
+    // --- agente (Claude Code u opencode) ---
+
+    #[test]
+    fn el_agente_viaja_con_su_nombre_y_un_aviso_viejo_es_de_claude_code() {
+        assert_eq!(serde_json::to_value(Agente::ClaudeCode).unwrap(), json!("claude-code"));
+        assert_eq!(serde_json::to_value(Agente::Opencode).unwrap(), json!("opencode"));
+        let a = stop("ok");
+        assert_eq!(a.agente, Agente::ClaudeCode);
+        let mut v = serde_json::to_value(&a).unwrap();
+        v.as_object_mut().unwrap().remove("agente");
+        assert_eq!(serde_json::from_value::<Aviso>(v).unwrap().agente, Agente::ClaudeCode);
+        let o = Aviso { agente: Agente::Opencode, ..a };
+        assert_eq!(serde_json::from_str::<Aviso>(&serde_json::to_string(&o).unwrap()).unwrap().agente, Agente::Opencode);
+    }
+
+    #[test]
+    fn la_etiqueta_de_opencode_va_al_final_del_estado_y_claude_no_la_lleva() {
+        let o = |a: Aviso| Aviso { agente: Agente::Opencode, ..a };
+        assert_eq!(o(stop("ok")).texto_estado(), "Terminó · opencode");
+        let con = Aviso { duracion_segundos: Some(252), archivos: Some(2), ..stop("ok") };
+        assert_eq!(o(con.clone()).texto_estado(), "Terminó en 4m 12s · 2 archivos · opencode");
+        assert_eq!(con.texto_estado(), "Terminó en 4m 12s · 2 archivos");
+        assert_eq!(o(Aviso { estado: Estado::Permiso, ..stop("ok") }).texto_estado(), "Te toca · necesita permiso · opencode");
+        assert_eq!(o(Aviso { estado: Estado::Pregunta, ..stop("ok") }).texto_estado(), "Te hizo una pregunta · opencode");
     }
 }

@@ -87,6 +87,35 @@ impl Decision {
     }
 }
 
+/// ¿Un texto de acción se puede mostrar entero? No si tiene saltos de línea de cualquier tipo (al colapsarlos se
+/// esconde la estructura) ni si es más largo de lo que se conserva.
+pub fn texto_completo(texto: &str) -> bool {
+    let salto = |c: char| c.is_whitespace() && c != ' ' && c != '\t';
+    !texto.contains(salto) && texto.chars().count() <= MAX_ACCION
+}
+
+/// La acción de un permiso que ya viene como texto (opencode), en una línea; sin texto, el nombre de la herramienta.
+pub fn accion_de_texto(herramienta: &str, texto: &str) -> String {
+    let linea = en_una_linea(texto);
+    match (linea.is_empty(), herramienta.is_empty()) {
+        (false, _) => linea,
+        (true, false) => herramienta.to_string(),
+        (true, true) => "una herramienta".to_string(),
+    }
+}
+
+impl Decision {
+    /// Lo que se le imprime al plugin de opencode: una línea con `allow` o `deny`; None = no imprimir nada.
+    pub fn salida_opencode(self) -> Option<String> {
+        let decision = match self {
+            Decision::Permitir => "allow",
+            Decision::Rechazar => "deny",
+            Decision::SinDecision => return None,
+        };
+        serde_json::to_string(&serde_json::json!({ "decision": decision })).ok()
+    }
+}
+
 /// Herramientas cuyo permiso no se puede contestar desde afuera (necesitan que la persona elija o apruebe el plan).
 pub(crate) const SIN_BOTONES: [&str; 2] = ["AskUserQuestion", "ExitPlanMode"];
 const MAX_ACCION: usize = 2000;
@@ -107,8 +136,7 @@ pub fn accion_completa(herramienta: &str, entrada: Option<&Value>) -> bool {
         return false;
     }
     let crudo = texto_crudo(herramienta, entrada).or_else(|| entrada_compacta(herramienta, entrada)).unwrap_or_default();
-    let salto = |c: char| c.is_whitespace() && c != ' ' && c != '\t';
-    !crudo.contains(salto) && crudo.chars().count() <= MAX_ACCION
+    texto_completo(&crudo)
 }
 
 /// Permitir solo se ofrece si lo que se aprueba se ve entero: la acción completa y sin recortar por las líneas de la tarjeta.
@@ -514,6 +542,33 @@ segunda" });
     }
 
     #[test]
+    fn la_salida_para_opencode_es_una_linea_con_allow_o_deny() {
+        assert_eq!(Decision::Permitir.salida_opencode().as_deref(), Some(r#"{"decision":"allow"}"#));
+        assert_eq!(Decision::Rechazar.salida_opencode().as_deref(), Some(r#"{"decision":"deny"}"#));
+        assert_eq!(Decision::SinDecision.salida_opencode(), None);
+        // La de Claude Code no cambia.
+        assert!(Decision::Permitir.salida_hook().unwrap().contains("hookSpecificOutput"));
+    }
+
+    #[test]
+    fn un_texto_es_completo_si_es_una_linea_y_no_pasa_el_tope() {
+        for ok in ["", "ls -la", "a\tb", &"a".repeat(2000)] {
+            assert!(texto_completo(ok), "{ok:?}");
+        }
+        for mal in ["a\nb", "a\r\nb", "a\u{2028}b", "a\u{85}b", &"a".repeat(2001)] {
+            assert!(!texto_completo(mal), "{mal:?}");
+        }
+    }
+
+    #[test]
+    fn la_accion_de_un_texto_es_una_linea_o_el_nombre() {
+        assert_eq!(accion_de_texto("bash", "  ls \n -la  "), "ls -la");
+        assert_eq!(accion_de_texto("bash", ""), "bash");
+        assert_eq!(accion_de_texto("", ""), "una herramienta");
+        assert_eq!(accion_de_texto("bash", &"x".repeat(5000)).chars().count(), 2000);
+    }
+
+    #[test]
     fn el_plazo_del_popup_es_la_espera_mas_un_margen() {
         let p = |s| Pedido { id: 1, botones: true, completa: true, espera_segundos: s };
         assert_eq!(p(300).plazo_ms(), 302_000);
@@ -541,6 +596,7 @@ segunda" });
             pedido: Some(Pedido { id: 5, botones: true, completa: true, espera_segundos: 300 }),
             desde_notificacion: false,
             herramienta: "Bash".into(),
+            agente: crate::aviso::Agente::ClaudeCode,
         };
         let json = serde_json::to_vec(&aviso).unwrap();
         assert_eq!(leer_mensaje(&json), Some(Mensaje::Aviso(Box::new(aviso))));
