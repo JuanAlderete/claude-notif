@@ -88,7 +88,7 @@ impl Decision {
 }
 
 /// Herramientas cuyo permiso no se puede contestar desde afuera (necesitan que la persona elija o apruebe el plan).
-const SIN_BOTONES: [&str; 2] = ["AskUserQuestion", "ExitPlanMode"];
+pub(crate) const SIN_BOTONES: [&str; 2] = ["AskUserQuestion", "ExitPlanMode"];
 const MAX_ACCION: usize = 2000;
 
 pub fn pedido_para(herramienta: &str, id: u64, espera_segundos: u64, completa: bool) -> Pedido {

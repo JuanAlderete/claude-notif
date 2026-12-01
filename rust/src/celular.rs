@@ -26,14 +26,12 @@ pub fn espera_de(aviso: &Aviso) -> Option<Espera> {
     let tipo = match aviso.estado {
         Estado::Termino => return None,
         Estado::Pregunta => Tipo::Pregunta,
-        // Estas herramientas piden una respuesta o una aprobación del plan, no un permiso de ejecución.
-        Estado::Permiso if HERRAMIENTAS_DE_PREGUNTA.contains(&aviso.herramienta.as_str()) => Tipo::Pregunta,
+        // Las herramientas sin botones piden una respuesta o la aprobación de un plan, no un permiso de ejecución.
+        Estado::Permiso if crate::permiso::SIN_BOTONES.contains(&aviso.herramienta.as_str()) => Tipo::Pregunta,
         Estado::Permiso => Tipo::Permiso,
     };
     Some(Espera { tipo, herramienta: aviso.herramienta.clone(), empujada: false })
 }
-
-const HERRAMIENTAS_DE_PREGUNTA: [&str; 2] = ["AskUserQuestion", "ExitPlanMode"];
 
 /// Si estás frente a la PC. `inactivo_ms` None: no se pudo medir.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
