@@ -139,6 +139,20 @@ impl Popup {
         if chat_al_frente(&aviso) {
             return;
         }
+        // Sin interrupciones (pantalla completa, bloqueada, No molestar): solo la entrada del Centro, sin tarjeta ni sonido.
+        // No se toca el timer de inactividad: si no hay nada más, el popup se cierra solo.
+        if !crate::no_molestar::mostrar_tarjeta(super::no_molestar::estado_usuario(), super::no_molestar::perfil_no_molestar()) {
+            // Una tarjeta vieja de la misma sesión quedaría con el estado anterior: sale como si la cerraras (reacomoda
+            // la pila y oculta la ventana si queda vacía). Su toast lo reemplaza el nuevo, que usa la misma etiqueta.
+            if !aviso.sesion.is_empty() {
+                let viejas: Vec<u32> = self.tarjetas.iter().filter(|v| v.aviso.sesion == aviso.sesion).map(|v| v.id).collect();
+                for id in viejas {
+                    self.iniciar_salida(id, false);
+                }
+            }
+            enviar_toast(&aviso);
+            return;
+        }
         // Se dibuja antes de sacar la tarjeta vieja de la misma sesión: si el dibujo falla, la vieja queda.
         let t = match self.g.dibujar(&aviso, super::enfasis()).and_then(|d| self.armar_visuales(aviso, d)) {
             Ok(t) => t,
@@ -176,8 +190,7 @@ impl Popup {
             self.enganchar_foco();
         }
         self.commit();
-        let a = &self.tarjetas[0].aviso;
-        super::toast::enviar(a, &uri::armar(&a.cwd, &a.sesion, a.abrir_chat, &a.origen));
+        enviar_toast(&self.tarjetas[0].aviso);
         if espera {
             if sonar {
                 let wav = super::ancho(&format!("{}\\Media\\Windows Notify Messaging.wav", std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into())));
@@ -444,6 +457,11 @@ impl Popup {
             }
         }
     }
+}
+
+/// Entrada del Centro de notificaciones (con o sin tarjeta).
+fn enviar_toast(a: &Aviso) {
+    super::toast::enviar(a, &uri::armar(&a.cwd, &a.sesion, a.abrir_chat, &a.origen));
 }
 
 /// ¿Ya estás mirando ese chat? VS Code: la ventana del proyecto al frente. Terminal: esa ventana con la pestaña
