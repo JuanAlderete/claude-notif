@@ -12,6 +12,7 @@ mod cola;
 mod color;
 mod foco;
 mod opencode;
+mod plugin_opencode;
 mod origen;
 mod permiso;
 mod hook;

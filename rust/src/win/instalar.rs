@@ -2,6 +2,8 @@
 //! notificaciones y protocolo claude-notif:// en HKCU (sin admin), e ícono junto al exe.
 
 use crate::ajustes::agregar_hooks;
+use crate::plugin_opencode::{self, Accion};
+use std::path::{Path, PathBuf};
 use windows::Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey, RegCreateKeyExW, RegSetValueExW};
 use windows::core::PCWSTR;
 
@@ -20,6 +22,29 @@ fn poner(clave: &str, nombre: Option<&str>, valor: &str) -> Result<(), String> {
         let _ = RegCloseKey(h);
         r.ok().map_err(|e| format!("{clave}\\{}: {e}", nombre.unwrap_or("(predeterminado)")))
     }
+}
+
+/// Instala el plugin de opencode bajo `home` solo si existe `~/.config/opencode`. `None` = opencode no está instalado.
+/// Escribe en un temporal sin extensión `.ts` (opencode carga todo `plugins/*.ts`) y lo renombra: nunca queda a medias.
+fn instalar_plugin(home: &Path, exe: &str) -> Result<Option<(PathBuf, Accion)>, String> {
+    if !plugin_opencode::carpeta_opencode(home).is_dir() {
+        return Ok(None);
+    }
+    let nuevo = plugin_opencode::renderizar(plugin_opencode::PLUGIN, exe)?;
+    let ruta = plugin_opencode::ruta_plugin(home);
+    let existente = std::fs::read_to_string(&ruta).ok();
+    let accion = plugin_opencode::decidir(existente.as_deref(), &nuevo);
+    if accion != Accion::SinCambios {
+        let carpeta = ruta.parent().ok_or("sin carpeta")?;
+        std::fs::create_dir_all(carpeta).map_err(|e| format!("{}: {e}", carpeta.display()))?;
+        let temporal = ruta.with_extension("ts.tmp");
+        let escrito = std::fs::write(&temporal, &nuevo).and_then(|_| std::fs::rename(&temporal, &ruta));
+        if let Err(e) = escrito {
+            let _ = std::fs::remove_file(&temporal);
+            return Err(format!("{}: {e}", ruta.display()));
+        }
+    }
+    Ok(Some((ruta, accion)))
 }
 
 fn pasos() -> Result<Vec<String>, String> {
@@ -57,6 +82,32 @@ fn pasos() -> Result<Vec<String>, String> {
     Ok(hecho)
 }
 
+/// Paso aparte: si falla se informa y el código de salida es 1, pero lo de Claude Code ya quedó hecho.
+fn instalar_plugin_opencode() -> i32 {
+    let resultado = std::env::current_exe().map_err(|e| e.to_string()).and_then(|exe| {
+        let home = std::env::var("USERPROFILE").map_err(|e| e.to_string())?;
+        instalar_plugin(Path::new(&home), &exe.to_string_lossy())
+    });
+    match resultado {
+        Ok(None) => {
+            println!("· opencode no está instalado, se omite el plugin");
+            0
+        }
+        Ok(Some((ruta, Accion::SinCambios))) => {
+            println!("✓ Plugin de opencode ya estaba al día en {}", ruta.display());
+            0
+        }
+        Ok(Some((ruta, _))) => {
+            println!("✓ Plugin de opencode instalado en {}", ruta.display());
+            0
+        }
+        Err(e) => {
+            eprintln!("✗ Plugin de opencode: {e}");
+            1
+        }
+    }
+}
+
 pub fn instalar() -> i32 {
     super::adjuntar_consola();
     match pasos() {
@@ -64,11 +115,100 @@ pub fn instalar() -> i32 {
             for h in hecho {
                 println!("✓ {h}");
             }
-            0
+            instalar_plugin_opencode()
         }
         Err(e) => {
             eprintln!("✗ {e}");
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod pruebas {
+    use super::*;
+
+    fn home_temporal(nombre: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("claude-notif-test-instalar-{nombre}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn con_opencode(home: &Path) {
+        std::fs::create_dir_all(plugin_opencode::carpeta_opencode(home)).unwrap();
+    }
+
+    #[test]
+    fn sin_carpeta_de_opencode_no_escribe_nada() {
+        let home = home_temporal("sin");
+        assert_eq!(instalar_plugin(&home, r"C:\Apps\x.exe").unwrap(), None);
+        assert!(!home.join(".config").exists());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn crea_el_plugin_con_la_ruta_del_exe_y_sin_temporal() {
+        let home = home_temporal("crea");
+        con_opencode(&home);
+        let (ruta, accion) = instalar_plugin(&home, r"C:\Mis Apps\Ñandú\x.exe").unwrap().unwrap();
+        assert_eq!(accion, Accion::Crear);
+        assert_eq!(ruta, plugin_opencode::ruta_plugin(&home));
+        let texto = std::fs::read_to_string(&ruta).unwrap();
+        assert!(texto.contains("const EXE = \"C:/Mis Apps/Ñandú/x.exe\""));
+        assert!(!texto.contains(plugin_opencode::MARCADOR));
+        let nombres: Vec<_> = std::fs::read_dir(ruta.parent().unwrap()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(nombres.len(), 1, "solo el plugin, sin temporales: {nombres:?}");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn repetir_con_el_mismo_exe_no_reescribe() {
+        let home = home_temporal("igual");
+        con_opencode(&home);
+        let (ruta, _) = instalar_plugin(&home, "C:/a/x.exe").unwrap().unwrap();
+        let antes = std::fs::metadata(&ruta).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let (_, accion) = instalar_plugin(&home, "C:/a/x.exe").unwrap().unwrap();
+        assert_eq!(accion, Accion::SinCambios);
+        assert_eq!(std::fs::metadata(&ruta).unwrap().modified().unwrap(), antes);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn cambiar_de_exe_actualiza_y_contenido_viejo_se_reemplaza() {
+        let home = home_temporal("cambia");
+        con_opencode(&home);
+        instalar_plugin(&home, "C:/a/x.exe").unwrap();
+        let (ruta, accion) = instalar_plugin(&home, "D:/b/y.exe").unwrap().unwrap();
+        assert_eq!(accion, Accion::Actualizar);
+        let texto = std::fs::read_to_string(&ruta).unwrap();
+        assert!(texto.contains("D:/b/y.exe") && !texto.contains("C:/a/x.exe"));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn un_archivo_distinto_a_mano_se_pisa() {
+        let home = home_temporal("mano");
+        con_opencode(&home);
+        let ruta = plugin_opencode::ruta_plugin(&home);
+        std::fs::create_dir_all(ruta.parent().unwrap()).unwrap();
+        std::fs::write(&ruta, "export default {}").unwrap();
+        let (_, accion) = instalar_plugin(&home, "C:/a/x.exe").unwrap().unwrap();
+        assert_eq!(accion, Accion::Actualizar);
+        assert!(std::fs::read_to_string(&ruta).unwrap().contains("C:/a/x.exe"));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn si_plugins_es_un_archivo_falla_con_error_y_no_deja_temporales() {
+        let home = home_temporal("bloqueado");
+        con_opencode(&home);
+        let carpeta = plugin_opencode::carpeta_opencode(&home);
+        std::fs::write(carpeta.join("plugins"), "no soy una carpeta").unwrap();
+        let e = instalar_plugin(&home, "C:/a/x.exe").unwrap_err();
+        assert!(!e.is_empty());
+        assert_eq!(std::fs::read_dir(&carpeta).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

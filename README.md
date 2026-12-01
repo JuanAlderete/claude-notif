@@ -107,7 +107,7 @@ copy target\release\claude-notif.exe ..\
 ..\claude-notif.exe instalar
 ```
 
-`instalar` hace tres cosas, todas en tu usuario (sin permisos de administrador):
+`instalar` hace tres cosas (más una opcional, si usás [opencode](#opencode)), todas en tu usuario (sin permisos de administrador):
 
 1. Agrega los hooks `Stop`, `Notification` y `PermissionRequest` a `~/.claude/settings.json`, sin tocar los que ya
    tenés, y deja una copia en `settings.json.antes-notificaciones.bak`. El de `PermissionRequest` lleva `timeout` 360
@@ -116,6 +116,24 @@ copy target\release\claude-notif.exe ..\
 3. Registra el protocolo `claude-notif://`, que usa el clic desde el Centro de notificaciones.
 
 Las sesiones de Claude Code que ya estaban abiertas toman los hooks al reiniciarse.
+
+## opencode
+
+También avisa de las sesiones de [opencode](https://opencode.ai): "Terminó" (o falló), permisos con **Permitir** y
+**Denegar** en la tarjeta, y preguntas. Las tarjetas y los avisos llevan la etiqueta "· opencode". La cola, el celular,
+no molestar y el registro funcionan igual que con Claude Code.
+
+- **Cómo se instala:** el mismo `instalar`. El plugin viene dentro del exe y se escribe en
+  `~/.config/opencode/plugins/claude-notif.ts` solo si existe `~/.config/opencode/`. No toca `opencode.json`. Volver a
+  correr `instalar` lo actualiza (por ejemplo si movés el exe). Si falla, `instalar` lo informa y sale con 1, pero lo de
+  Claude Code ya quedó hecho.
+- **Requisitos:** opencode 2.x con la API V2 de plugins (verificado en 2.4.3).
+- **Desinstalar:** borrá `~/.config/opencode/plugins/claude-notif.ts`.
+- **Límites conocidos:**
+  - No muestra "archivos tocados": opencode no los publica en sus eventos.
+  - Con `opencode run` (sin interfaz) opencode rechaza los permisos solo, así que los botones no llegan a ganar.
+  - Si opencode corre su servicio compartido en segundo plano, el clic en la tarjeta puede no llegar a la terminal.
+- **Tests del plugin:** `node --experimental-strip-types --test "opencode/*.test.ts"` (desde la raíz del repo).
 
 ## Desinstalar
 
@@ -131,10 +149,13 @@ Claude Code ──hook (stdin JSON)──> claude-notif.exe hook ──named pip
                                     │ arma el aviso y averigua           │ ventana sin foco, tarjetas
                                     │ dónde corre el chat                │ Direct2D + DirectComposition
                                     └ si no hay popup, lo lanza          └ se cierra solo al minuto
+opencode ──plugin claude-notif.ts──> (lanza el mismo `hook` con su propio JSON)
 ```
 
 - `src/` tiene la lógica pura (con tests): armar el aviso, worktrees, colores y contraste, posiciones de la pila,
   curvas de animación, la URI del protocolo y la elección de ventana.
+- `opencode/claude-notif.ts` es el plugin de opencode: traduce sus eventos y llama a `claude-notif.exe hook`; no decide
+  nada. Va embebido en el exe y `instalar` lo copia con la ruta del exe puesta.
 - `src/win/` tiene solo las llamadas a Windows: pipe, popup, dibujo, toast, ventanas, abrir e instalar.
 - El hook nunca rompe a Claude Code: siempre sale con 0. Solo espera en un `PermissionRequest` con botones, hasta
   `permiso_espera_segundos` (300 por defecto, tope 340; se cambia en `%APPDATA%\claude-notif\ajustes.json`). Si
