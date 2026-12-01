@@ -14,6 +14,8 @@ pub struct Preferencias {
     /// None: se usa `~/.claude/ntfy-topico.txt`.
     pub ntfy_topico: Option<String>,
     pub registro_dias: u64,
+    /// Servidor ntfy; cambiarlo sirve para un servidor propio (y para probar contra uno local).
+    pub ntfy_servidor: String,
 }
 
 impl Default for Preferencias {
@@ -27,6 +29,7 @@ impl Default for Preferencias {
             cola_termino_minutos: 30,
             ntfy_topico: None,
             registro_dias: 90,
+            ntfy_servidor: "https://ntfy.sh".into(),
         }
     }
 }
@@ -53,6 +56,7 @@ pub fn desde_json(crudo: &str) -> Preferencias {
         cola_termino_minutos: numero(&raiz, "cola_termino_minutos", d.cola_termino_minutos),
         ntfy_topico: texto_no_vacio(&raiz, "ntfy_topico"),
         registro_dias: numero(&raiz, "registro_dias", d.registro_dias),
+        ntfy_servidor: texto_no_vacio(&raiz, "ntfy_servidor").unwrap_or(d.ntfy_servidor),
     }
 }
 
@@ -66,7 +70,7 @@ pub fn cargar(leer: &dyn Fn() -> Option<String>) -> Preferencias {
 // - Campo con tipo incorrecto (string, null, bool, float, lista), negativo o más grande que u32 -> el default de ese campo.
 // - Un campo roto no arrastra a los demás.
 // - Borde: 0 es válido (desactiva el filtro de turnos cortos); u32::MAX válido, u32::MAX + 1 no.
-// - Atajo vacío -> default; tópico vacío o en blanco -> None.
+// - Atajo vacío -> default; tópico vacío o en blanco -> None; servidor vacío o con otro tipo -> https://ntfy.sh (que la URL sirva lo decide `servidor`).
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -78,14 +82,14 @@ mod tests {
             (d.min_turno_segundos, d.permiso_espera_segundos, d.ausente_minutos, d.sin_atender_minutos, d.cola_termino_minutos, d.registro_dias),
             (30, 300, 5, 5, 30, 90)
         );
-        assert_eq!((d.atajo.as_str(), d.ntfy_topico), ("Ctrl+Alt+C", None));
+        assert_eq!((d.atajo.as_str(), d.ntfy_topico, d.ntfy_servidor.as_str()), ("Ctrl+Alt+C", None, "https://ntfy.sh"));
     }
 
     #[test]
     fn lee_todos_los_campos() {
         let p = desde_json(
             r#"{"min_turno_segundos":12,"permiso_espera_segundos":60,"ausente_minutos":2,"sin_atender_minutos":3,
-                "atajo":"Ctrl+Shift+N","cola_termino_minutos":10,"ntfy_topico":"mi-topico","registro_dias":7}"#,
+                "atajo":"Ctrl+Shift+N","cola_termino_minutos":10,"ntfy_topico":"mi-topico","registro_dias":7,"ntfy_servidor":"http://127.0.0.1:9"}"#,
         );
         assert_eq!(
             p,
@@ -98,6 +102,7 @@ mod tests {
                 cola_termino_minutos: 10,
                 ntfy_topico: Some("mi-topico".into()),
                 registro_dias: 7,
+                ntfy_servidor: "http://127.0.0.1:9".into(),
             }
         );
         assert_eq!(desde_json(r#"{"min_turno_segundos":45}"#).min_turno_segundos, 45);
@@ -134,7 +139,7 @@ mod tests {
     #[test]
     fn cada_campo_numerico_cae_a_su_propio_default() {
         let p = desde_json(
-            r#"{"min_turno_segundos":"x","permiso_espera_segundos":"x","ausente_minutos":"x","sin_atender_minutos":"x","cola_termino_minutos":"x","registro_dias":"x","atajo":5}"#,
+            r#"{"min_turno_segundos":"x","permiso_espera_segundos":"x","ausente_minutos":"x","sin_atender_minutos":"x","cola_termino_minutos":"x","registro_dias":"x","atajo":5,"ntfy_servidor":5}"#,
         );
         assert_eq!(p, Preferencias::default());
     }
@@ -163,5 +168,13 @@ mod tests {
         assert_eq!(cargar(&|| Some(r#"{"registro_dias":3}"#.into())).registro_dias, 3);
         assert_eq!(cargar(&|| None), Preferencias::default());
         assert_eq!(cargar(&|| Some("{roto".into())), Preferencias::default());
+    }
+
+    #[test]
+    fn el_servidor_ntfy_se_lee_se_recorta_y_vuelve_a_ntfy_sh_si_no_sirve() {
+        assert_eq!(desde_json(r#"{"ntfy_servidor":" http://127.0.0.1:8080 "}"#).ntfy_servidor, "http://127.0.0.1:8080");
+        for malo in [r#""""#, r#""   ""#, "7", "null", "[]", "true"] {
+            assert_eq!(desde_json(&format!(r#"{{"ntfy_servidor":{malo}}}"#)).ntfy_servidor, "https://ntfy.sh", "{malo}");
+        }
     }
 }

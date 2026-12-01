@@ -88,7 +88,7 @@ impl Decision {
 }
 
 /// Herramientas cuyo permiso no se puede contestar desde afuera (necesitan que la persona elija o apruebe el plan).
-const SIN_BOTONES: [&str; 2] = ["AskUserQuestion", "ExitPlanMode"];
+pub(crate) const SIN_BOTONES: [&str; 2] = ["AskUserQuestion", "ExitPlanMode"];
 const MAX_ACCION: usize = 2000;
 
 pub fn pedido_para(herramienta: &str, id: u64, espera_segundos: u64, completa: bool) -> Pedido {
@@ -540,6 +540,7 @@ segunda" });
             archivos: None,
             pedido: Some(Pedido { id: 5, botones: true, completa: true, espera_segundos: 300 }),
             desde_notificacion: false,
+            herramienta: "Bash".into(),
         };
         let json = serde_json::to_vec(&aviso).unwrap();
         assert_eq!(leer_mensaje(&json), Some(Mensaje::Aviso(Box::new(aviso))));

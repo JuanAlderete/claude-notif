@@ -7,6 +7,8 @@ pub mod instalar;
 pub mod no_molestar;
 pub mod pipe;
 pub mod popup;
+pub mod presencia;
+pub mod red;
 pub mod toast;
 pub mod ventana;
 

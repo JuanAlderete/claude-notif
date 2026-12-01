@@ -68,6 +68,9 @@ pub struct Aviso {
     /// true: viene de una Notification `permission_prompt` (instalaciones sin el hook PermissionRequest): sin pedido ni botones.
     #[serde(default)]
     pub desde_notificacion: bool,
+    /// Herramienta que pide permiso (solo en un PermissionRequest); sirve para el aviso al celular, nunca su contenido.
+    #[serde(default)]
+    pub herramienta: String,
 }
 
 impl Aviso {
@@ -117,6 +120,7 @@ pub fn construir_aviso(entrada: &Value, ctx: &Contexto) -> Option<Aviso> {
     let texto_de = |k: &str| entrada.get(k).and_then(Value::as_str).unwrap_or("").to_string();
     let (mut duracion, mut resultado, mut archivos, mut pedido) = (None, None, None, None);
     let mut desde_notificacion = false;
+    let mut nombre_herramienta = String::new();
     let (estado, texto) = match entrada.get("hook_event_name").and_then(Value::as_str)? {
         "Stop" => {
             let transcript = entrada.get("transcript_path").and_then(Value::as_str).and_then(|r| (ctx.leer_archivo)(r));
@@ -151,6 +155,7 @@ pub fn construir_aviso(entrada: &Value, ctx: &Contexto) -> Option<Aviso> {
         },
         "PermissionRequest" => {
             let herramienta = entrada.get("tool_name").and_then(Value::as_str).unwrap_or("");
+            nombre_herramienta = herramienta.to_string();
             let entrada_herramienta = entrada.get("tool_input");
             let texto = permiso::resumen_accion(herramienta, entrada_herramienta);
             let completa = permiso::accion_completa(herramienta, entrada_herramienta) && texto.chars().count() <= MAX_RESUMEN;
@@ -179,6 +184,7 @@ pub fn construir_aviso(entrada: &Value, ctx: &Contexto) -> Option<Aviso> {
         archivos,
         pedido,
         desde_notificacion,
+        herramienta: nombre_herramienta,
     })
 }
 
@@ -857,5 +863,22 @@ rm -rf ~" })));
         for (r, marca) in [(Some(Resultado::Fallo), "✗ "), (Some(Resultado::Ok), "✓ "), (Some(Resultado::Pregunta), ""), (None, "")] {
             assert_eq!(Aviso { resultado: r, ..stop("ok") }.marca_texto(), marca, "{r:?}");
         }
+    }
+
+    #[test]
+    fn el_permiso_guarda_el_nombre_de_la_herramienta_y_los_demas_avisos_no() {
+        let a = construir_aviso(&permiso("Bash", json!({ "command": "rm -rf /" })), &ctx(&sin_archivo)).unwrap();
+        assert_eq!(a.herramienta, "Bash");
+        let b = construir_aviso(&permiso("mcp__git__push", Value::Null), &ctx(&sin_archivo)).unwrap();
+        assert_eq!(b.herramienta, "mcp__git__push");
+        assert_eq!(construir_aviso(&base(json!({ "hook_event_name": "PermissionRequest" })), &ctx(&sin_archivo)).unwrap().herramienta, "");
+        assert_eq!(stop("ok").herramienta, "");
+    }
+
+    #[test]
+    fn un_aviso_viejo_sin_herramienta_igual_se_lee() {
+        let mut v = serde_json::to_value(stop("ok")).unwrap();
+        v.as_object_mut().unwrap().remove("herramienta");
+        assert_eq!(serde_json::from_value::<Aviso>(v).unwrap().herramienta, "");
     }
 }

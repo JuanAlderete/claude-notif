@@ -22,12 +22,28 @@ está esperando, y con un clic te lleva a él, sea un chat de la extensión de V
 - **Atajo global** (`Ctrl+Alt+C` por defecto): lleva al próximo chat que te espera, aunque la tarjeta ya se haya ido.
   El orden es primero los chats que esperan una respuesta (permiso o pregunta), el más viejo antes, y después los
   "Terminó" que todavía no viste. Cada pulsación enfoca uno y lo saca de la cola; también sale cuando vas a ese chat
-  por tu cuenta, o cuando contestás su permiso desde la tarjeta. Los "Terminó" vencen a los 30 minutos y las
+  por tu cuenta y tocás algo ahí, o cuando contestás su permiso desde la tarjeta. Los "Terminó" vencen a los 30 minutos y las
   esperas a las 2 horas. Una cola con chats mantiene vivo el popup hasta entonces (si no, se cierra al minuto). Se cambia en `%APPDATA%\claude-notif\ajustes.json`:
   `"atajo": "Ctrl+Shift+N"` (modificadores `Ctrl`, `Alt`, `Shift` y `Win`; tecla de la A a la Z, del 0 al 9 o de la
   F1 a la F24; hace falta al menos un modificador) y `"cola_termino_minutos": 30`. Si el atajo no se entiende se
   usa el de fábrica, y si otra aplicación ya lo tiene el motivo queda en `%TEMP%\claude-notif\errores.log`; en los
   dos casos lo demás sigue andando.
+- **Aviso al celular** (opcional, con [ntfy](https://ntfy.sh)): si un permiso o una pregunta lleva 5 minutos sin
+  atenderse y vos estás ausente (5 minutos sin tocar teclado ni mouse, o la pantalla bloqueada), el popup manda un
+  aviso a tu teléfono: "<proyecto> · Te toca" y "Necesita permiso para Bash" o "Te hizo una pregunta". Es uno solo por
+  espera, aunque lleguen avisos repetidos del mismo chat (un permiso y su notificación, o un recordatorio). Si
+  contestás, o tocás algo estando en ese chat, o volvés a la PC antes, no se manda nada; un chat que quedó al frente
+  mientras te ibas (un minuto o más sin tocar nada) sigue esperando, así que también avisa; si estás tocando algo, ya
+  lo estás viendo. Una espera nueva, después de contestar o de tocar algo desde la anterior, cuenta aparte. Sin
+  el aviso configurado, estas esperas no mantienen abierto el popup. Avisa aunque la ventana del chat no se pueda enfocar con el atajo. "Terminó" nunca se manda. Para activarlo, instalá la app de ntfy en el celular, suscribite a
+  un tópico y poné su nombre en `%USERPROFILE%\.claude\ntfy-topico.txt` (una línea) o en `ajustes.json`:
+  `"ntfy_topico": "mi-tópico-largo"` (de 1 a 64 caracteres: letras, números, `-` y `_`). Sin tópico queda apagado, en
+  silencio; si el tópico o el servidor no sirven, el motivo queda en `errores.log` (sin repetir el tópico). También se
+  ajustan `"sin_atender_minutos": 5`, `"ausente_minutos": 5` y `"ntfy_servidor": "https://ntfy.sh"` (para un servidor
+  propio). Un error del servidor (por ejemplo el 429 por exceso de avisos) deja una línea en el log y no se reintenta.
+  **Privacidad**: los tópicos de ntfy.sh son públicos para quien conozca el nombre, así que elegí uno largo y difícil
+  de adivinar. Lo único que sale de tu PC es el nombre del proyecto, el estado y el nombre de la herramienta; nunca
+  el resumen del chat, el comando ni los archivos.
 - No avisa si ya estás mirando ese chat; en una terminal con varias pestañas, solo cuenta la pestaña del chat.
 - También deja una copia en el Centro de notificaciones de Windows (sin banner), si las notificaciones están activadas.
 
