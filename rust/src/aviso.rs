@@ -173,7 +173,8 @@ pub fn construir(entrada: &Value, ctx: &Contexto) -> Option<Construido> {
             } else {
                 // Duración desconocida (transcript ausente o raro): se avisa igual, sin mostrarla.
                 duracion = inicio_ms.and_then(|i| turno::duracion_desde(i, ctx.ahora_ms));
-                suprimido = duracion.is_some_and(|s| s < ctx.min_turno_segundos);
+                // Un turno corto se silencia sólo si lo abrió la persona: el que abre un agente no lo está mirando nadie.
+                suprimido = duracion.is_some_and(|s| s < ctx.min_turno_segundos) && transcript.as_deref().is_some_and(turno::lo_inicio_la_persona);
                 resultado = resumen.map(|r| if r.fallo { Resultado::Fallo } else { Resultado::Ok });
                 (Estado::Termino, t)
             }
@@ -812,6 +813,19 @@ rm -rf ~" })));
         assert_eq!((largo.suprimido, largo.inicio_ms), (false, Some(T0)));
         let pregunta = construir_stop(t, "¿Sigo?", 2, 30).unwrap();
         assert_eq!((pregunta.suprimido, pregunta.inicio_ms), (false, Some(T0)));
+    }
+
+    #[test]
+    fn un_turno_corto_que_abrio_un_agente_avisa_igual() {
+        // El orquestador para a un agente y te escribe en 5 s: no lo estabas mirando, así que no se silencia.
+        for kind in ["task-notification", "peer"] {
+            let t = json!({ "type": "user", "timestamp": "2026-11-30T14:03:12Z", "origin": { "kind": kind }, "message": { "content": "aviso" } });
+            let c = construir_stop(Some(t.to_string()), "Listo.", 5, 30).unwrap();
+            assert_eq!((c.suprimido, c.inicio_ms, c.aviso.duracion_segundos), (false, Some(T0), Some(5)), "{kind}");
+        }
+        // El mismo turno corto escrito por la persona sí se silencia.
+        let humano = json!({ "type": "user", "timestamp": "2026-11-30T14:03:12Z", "origin": { "kind": "human" }, "message": { "content": "hacé esto" } });
+        assert!(construir_stop(Some(humano.to_string()), "Listo.", 5, 30).unwrap().suprimido);
     }
 
     #[test]

@@ -84,6 +84,19 @@ pub fn inicio_del_turno(transcript: &str) -> Option<i64> {
         .and_then(|l| parsear_iso_utc(l.get("timestamp")?.as_str()?))
 }
 
+/// ¿El turno lo abrió la persona? Sólo entonces un turno corto se puede silenciar: lo está mirando. Un aviso de una
+/// tarea o de un agente (`origin.kind` distinto de "human") abre el turno sin que la persona esté ahí. Sin `origin`
+/// (transcript viejo) o sin pedido legible, queda como antes: true.
+pub fn lo_inicio_la_persona(transcript: &str) -> bool {
+    match lineas_validas(transcript).rev().find(es_pedido) {
+        Some(pedido) => match pedido.get("origin") {
+            None => true,
+            Some(origen) => origen.get("kind").and_then(Value::as_str) == Some("human"),
+        },
+        None => true,
+    }
+}
+
 /// Cómo terminó el turno actual, según el transcript.
 #[derive(Debug, PartialEq, Eq)]
 pub struct ResumenTurno {
@@ -199,6 +212,52 @@ mod tests {
     }
     fn unir(lineas: &[String]) -> String {
         lineas.join("\n")
+    }
+
+    /// Un pedido con `origin` (como los escribe Claude Code: `{"kind": ...}`).
+    fn con_origen(origen: Value, ts: &str) -> String {
+        json!({ "type": "user", "timestamp": ts, "origin": origen, "message": { "content": "aviso" } }).to_string()
+    }
+
+    // --- ¿lo inició la persona? (para silenciar un turno corto) ---
+
+    #[test]
+    fn un_pedido_escrito_por_la_persona_lo_inicio_ella() {
+        assert!(lo_inicio_la_persona(&unir(&[con_origen(json!({ "kind": "human" }), "2026-11-30T14:03:12Z")])));
+        // Transcript viejo, sin `origin`: como hasta ahora.
+        assert!(lo_inicio_la_persona(&unir(&[user(json!("hacé esto"), "2026-11-30T14:03:12Z")])));
+    }
+
+    #[test]
+    fn un_turno_que_abrio_un_agente_o_una_tarea_no_lo_inicio_la_persona() {
+        for kind in ["task-notification", "peer", "algo-que-sume-claude-code"] {
+            let t = unir(&[con_origen(json!({ "kind": kind }), "2026-11-30T14:03:12Z"), asistente("2026-11-30T14:03:14Z")]);
+            assert!(!lo_inicio_la_persona(&t), "{kind}");
+        }
+    }
+
+    #[test]
+    fn decide_el_ultimo_pedido_y_no_un_tool_result() {
+        let humano = con_origen(json!({ "kind": "human" }), "2026-11-30T14:00:00Z");
+        let tarea = con_origen(json!({ "kind": "task-notification" }), "2026-11-30T14:03:12Z");
+        assert!(!lo_inicio_la_persona(&unir(&[humano.clone(), asistente("2026-11-30T14:01:00Z"), tarea.clone(), resultado("2026-11-30T14:03:13Z")])));
+        assert!(lo_inicio_la_persona(&unir(&[tarea, asistente("2026-11-30T14:03:20Z"), humano, resultado("2026-11-30T14:03:21Z")])));
+    }
+
+    #[test]
+    fn un_origen_raro_no_es_de_la_persona() {
+        // `origin` presente pero sin un `kind` "human" legible: no se puede decir que lo escribió la persona.
+        for origen in [json!({}), json!({ "kind": 3 }), json!("human"), json!(null), json!({ "kind": "Human" })] {
+            assert!(!lo_inicio_la_persona(&unir(&[con_origen(origen.clone(), "2026-11-30T14:03:12Z")])), "{origen}");
+        }
+    }
+
+    #[test]
+    fn sin_pedido_legible_queda_como_hasta_ahora() {
+        // Sin pedido no hay inicio, y sin inicio el turno no se silencia: el valor sólo tiene que ser el de antes.
+        for t in ["", "{roto", &unir(&[asistente("2026-11-30T14:03:12Z")])] {
+            assert!(lo_inicio_la_persona(t), "{t:?}");
+        }
     }
 
     #[test]
