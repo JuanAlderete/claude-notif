@@ -78,17 +78,19 @@ fn lineas_validas(transcript: &str) -> impl DoubleEndedIterator<Item = Value> + 
 
 /// Instante (ms) del último pedido real de la persona en el transcript JSONL.
 pub fn inicio_del_turno(transcript: &str) -> Option<i64> {
-    lineas_validas(transcript)
-        .rev()
-        .find(es_pedido)
-        .and_then(|l| parsear_iso_utc(l.get("timestamp")?.as_str()?))
+    pedido_que_abrio_el_turno(transcript).and_then(|l| parsear_iso_utc(l.get("timestamp")?.as_str()?))
+}
+
+/// La línea que abrió el turno actual: el último pedido. Una sola definición para cuándo empezó y quién lo abrió.
+fn pedido_que_abrio_el_turno(transcript: &str) -> Option<Value> {
+    lineas_validas(transcript).rev().find(es_pedido)
 }
 
 /// ¿El turno lo abrió la persona? Sólo entonces un turno corto se puede silenciar: lo está mirando. Un aviso de una
 /// tarea o de un agente (`origin.kind` distinto de "human") abre el turno sin que la persona esté ahí. Sin `origin`
 /// (transcript viejo) o sin pedido legible, queda como antes: true.
 pub fn lo_inicio_la_persona(transcript: &str) -> bool {
-    match lineas_validas(transcript).rev().find(es_pedido) {
+    match pedido_que_abrio_el_turno(transcript) {
         Some(pedido) => match pedido.get("origin") {
             None => true,
             Some(origen) => origen.get("kind").and_then(Value::as_str) == Some("human"),
