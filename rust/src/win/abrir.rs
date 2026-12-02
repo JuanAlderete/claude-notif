@@ -40,7 +40,7 @@ fn abrir_vscode(d: &Destino) {
     if !crate::uri::ruta_local_valida(&d.cwd) {
         return;
     }
-    let (proyecto, raiz, worktree) = crate::aviso::ubicar(&d.cwd);
+    let (proyecto, raiz, worktree) = crate::aviso::ubicar_con(&d.cwd, &|r| std::fs::read_to_string(r).ok());
     unsafe {
         let _ = AllowSetForegroundWindow(ASFW_ANY);
     }
