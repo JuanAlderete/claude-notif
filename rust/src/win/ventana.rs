@@ -91,7 +91,9 @@ fn consola_del_padre() -> Option<(i64, String)> {
 }
 
 /// `desde_pid`: el proceso del agente cuando avisa por su cuenta (opencode); None: se parte del padre del hook.
-pub fn localizar(entrypoint: Option<&str>, desde_pid: Option<u32>) -> Origen {
+/// `titulo_esperado`: el título que el agente le puso a la ventana; se consulta solo si la consola y los padres no
+/// alcanzan (en Git Bash, Cygwin no deja la cadena de padres llegar a mintty).
+pub fn localizar(entrypoint: Option<&str>, desde_pid: Option<u32>, titulo_esperado: &dyn Fn() -> Option<String>) -> Origen {
     if entrypoint == Some("claude-vscode") {
         return Origen::Vscode;
     }
@@ -104,7 +106,22 @@ pub fn localizar(entrypoint: Option<&str>, desde_pid: Option<u32>) -> Origen {
         .filter(|(_, (_, exe))| exe.eq_ignore_ascii_case("WindowsTerminal.exe"))
         .filter_map(|(p, _)| ventanas.get(p).and_then(|v| v.first().copied()))
         .collect();
-    origen::elegir(entrypoint, consola, &ancestros, &terminales)
+    let encontrado = origen::elegir(entrypoint, consola, &ancestros, &terminales);
+    if encontrado != Origen::Ninguno {
+        return encontrado;
+    }
+    // Git Bash: la ventana es de mintty y ningún ancestro llega a ella; se busca por el título del agente.
+    let mintty = ventanas_de("mintty.exe");
+    if let Some(esperado) = titulo_esperado().filter(|t| !t.is_empty()) {
+        if let Some(ventana) = origen::ventana_por_titulo(&mintty, &esperado) {
+            return Origen::Ventana { hwnd: ventana.0, titulo: ventana.1 };
+        }
+    }
+    // Sin título que la identifique: con una sola ventana de Git Bash no hay dudas; con varias, no se adivina.
+    match mintty.as_slice() {
+        [(hwnd, titulo)] => Origen::Ventana { hwnd: *hwnd, titulo: titulo.clone() },
+        _ => Origen::Ninguno,
+    }
 }
 
 /// Ventanas principales de todos los procesos con ese ejecutable, con su título.

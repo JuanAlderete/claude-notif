@@ -197,11 +197,12 @@ export function armarPayload(
   const cwd = info.directorio || entorno.directorioPlugin
   if (!cwd) return null
   const campos: Record<string, string | number | undefined> = { agente: "opencode", sesion: interp.sesion, cwd }
+  // El título va en todos los eventos: el exe lo usa para enfocar la ventana "OC | <título>" del chat.
+  campos.titulo = info.titulo
   if (entorno.pid !== undefined && Number.isInteger(entorno.pid) && entorno.pid > 0) campos.pid = entorno.pid
   switch (interp.tipo) {
     case "turno":
       campos.evento = interp.fallo === undefined ? "terminado" : "error"
-      campos.titulo = info.titulo
       campos.resumen = (interp.fallo || interp.texto) && recortar(interp.fallo || interp.texto, MAX_TEXTO_PAYLOAD)
       campos.duracion_segundos = interp.duracion
       break

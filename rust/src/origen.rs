@@ -76,6 +76,22 @@ pub fn mismo_titulo(a: &str, b: &str) -> bool {
     !a.is_empty() && a == b
 }
 
+/// El título que opencode escribe en la ventana: `OC | ` + el título de la sesión, recortado a 40 caracteres
+/// (37 + `…`). Espeja el TUI de opencode 2.4.3; si opencode lo cambia, no coincide y queda el respaldo de una ventana.
+pub fn titulo_opencode(titulo: &str) -> String {
+    let unidades: Vec<u16> = titulo.encode_utf16().collect();
+    if unidades.len() > 40 {
+        format!("OC | {}…", String::from_utf16_lossy(&unidades[..37]))
+    } else {
+        format!("OC | {titulo}")
+    }
+}
+
+/// La ventana cuyo título es el esperado (sin la marca/spinner ni el relleno), con el título tal como lo ve Windows.
+pub fn ventana_por_titulo(ventanas: &[(i64, String)], esperado: &str) -> Option<(i64, String)> {
+    ventanas.iter().find(|(_, titulo)| mismo_titulo(titulo, esperado)).cloned()
+}
+
 // Modos de falla:
 // - Extensión de VS Code o VS Code entre los padres -> Vscode, aunque haya consola.
 // - Consola con ventana dueña -> esa ventana y su título.
@@ -183,5 +199,38 @@ mod tests {
         assert!(!mismo_titulo("⠂ Notificaciones", "⠂ Otra sesión"));
         assert!(!mismo_titulo("", "Notificaciones"));
         assert!(!mismo_titulo("⠂ ", "✳ "));
+    }
+
+    #[test]
+    fn el_titulo_de_opencode_es_el_de_la_ventana() {
+        assert_eq!(titulo_opencode("Arreglar el login"), "OC | Arreglar el login");
+        assert_eq!(titulo_opencode(&"x".repeat(40)), format!("OC | {}", "x".repeat(40)));
+        assert_eq!(titulo_opencode(&"x".repeat(41)), format!("OC | {}…", "x".repeat(37)));
+        assert_eq!(titulo_opencode("Notificaciones Claude/opencode con Git Bash"), "OC | Notificaciones Claude/opencode con Gi…");
+    }
+
+    #[test]
+    fn la_ventana_se_encuentra_por_su_titulo() {
+        let ventanas = [
+            (1, "OC | Otra sesión".to_string()),
+            (2, "OC | Notificaciones Claude/opencode con Gi…\u{a0}\u{a0}".to_string()),
+        ];
+        let esperado = titulo_opencode("Notificaciones Claude/opencode con Git Bash");
+        assert_eq!(ventana_por_titulo(&ventanas, &esperado).map(|(h, _)| h), Some(2));
+    }
+
+    #[test]
+    fn el_titulo_de_claude_se_encuentra_sin_la_marca_ni_el_relleno() {
+        let ventanas = [(7, "✳ Key duplicada loose:9 en E2E\u{a0}\u{a0}\u{a0}".to_string())];
+        let r = ventana_por_titulo(&ventanas, "Key duplicada loose:9 en E2E");
+        assert_eq!(r.as_ref().map(|(h, _)| *h), Some(7));
+        assert_eq!(r.map(|(_, t)| t), Some("✳ Key duplicada loose:9 en E2E\u{a0}\u{a0}\u{a0}".to_string()));
+    }
+
+    #[test]
+    fn sin_titulo_igual_no_elige_ventana() {
+        assert_eq!(ventana_por_titulo(&[(1, "Otra".into())], "Key"), None);
+        assert_eq!(ventana_por_titulo(&[(1, String::new())], ""), None);
+        assert_eq!(ventana_por_titulo(&[], "Key"), None);
     }
 }

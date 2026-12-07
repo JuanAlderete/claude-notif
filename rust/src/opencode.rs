@@ -8,7 +8,7 @@
 //!   "sesion": "ses_abc",              // obligatorio
 //!   "cwd": "C:\\repo",                // obligatorio
 //!   "pid": 1234,                      // proceso de opencode: de ahí parte la búsqueda de su ventana
-//!   "titulo": "título de la sesión",  // se muestra si no hay `resumen`
+//!   "titulo": "título de la sesión",  // se muestra si no hay `resumen`; también identifica la ventana `OC | …`
 //!   "resumen": "último texto del asistente",   // terminado / error
 //!   "duracion_segundos": 42,                   // terminado / error
 //!   "archivos": 3,                             // terminado
@@ -36,14 +36,27 @@ pub fn es_opencode(entrada: &Value) -> bool {
     entrada.get("agente").and_then(Value::as_str) == Some("opencode")
 }
 
-/// Para el foco: None si el payload no es de opencode; Some(pid) si lo es (pid None si falta o no sirve).
+/// Lo que un payload de opencode aporta para encontrar su ventana: el proceso del agente y el título de la sesión
+/// (el que opencode muestra como `OC | <título>`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Foco {
+    pub pid: Option<u32>,
+    pub titulo: Option<String>,
+}
+
+/// Para el foco: None si el payload no es de opencode; si lo es, su pid y su título cuando sirven.
 /// Un payload de Claude Code se descarta con un `contains`, sin parsearlo.
-pub fn foco_de(crudo: &str) -> Option<Option<u32>> {
+pub fn foco_de(crudo: &str) -> Option<Foco> {
     if !crudo.contains("\"agente\"") {
         return None;
     }
     let entrada: Value = serde_json::from_str(crudo).ok()?;
-    es_opencode(&entrada).then(|| entrada.get("pid").and_then(Value::as_u64).and_then(|p| u32::try_from(p).ok()).filter(|p| *p != 0))
+    if !es_opencode(&entrada) {
+        return None;
+    }
+    let pid = entrada.get("pid").and_then(Value::as_u64).and_then(|p| u32::try_from(p).ok()).filter(|p| *p != 0);
+    let titulo = entrada.get("titulo").and_then(Value::as_str).filter(|t| !t.trim().is_empty()).map(str::to_string);
+    Some(Foco { pid, titulo })
 }
 
 pub fn construir(entrada: &Value, ctx: &Contexto) -> Option<Construido> {
@@ -377,19 +390,24 @@ mod tests {
     }
 
     #[test]
-    fn el_foco_toma_el_pid_solo_de_un_payload_de_opencode() {
+    fn el_foco_toma_pid_y_titulo_solo_de_un_payload_de_opencode() {
         let crudo = |v: Value| v.to_string();
-        assert_eq!(foco_de(&crudo(base(json!({ "evento": "terminado", "pid": 1234 })))), Some(Some(1234)));
-        assert_eq!(foco_de(&crudo(base(json!({ "evento": "terminado" })))), Some(None), "opencode sin pid");
+        let foco = |pid, titulo: Option<&str>| Some(Foco { pid, titulo: titulo.map(str::to_string) });
+        assert_eq!(foco_de(&crudo(base(json!({ "evento": "terminado", "pid": 1234, "titulo": "Mi sesión" })))), foco(Some(1234), Some("Mi sesión")));
+        assert_eq!(foco_de(&crudo(base(json!({ "evento": "terminado" })))), foco(None, None), "opencode sin pid ni título");
+        assert_eq!(foco_de(&crudo(base(json!({ "evento": "permiso", "titulo": "Otra" })))), foco(None, Some("Otra")));
         for malo in [json!("1234"), json!(-5), json!(0), json!(1.5), json!(4_294_967_296u64), json!(null)] {
-            assert_eq!(foco_de(&crudo(base(json!({ "pid": malo.clone() })))), Some(None), "{malo}");
+            assert_eq!(foco_de(&crudo(base(json!({ "pid": malo.clone() })))), foco(None, None), "{malo}");
+        }
+        for malo in [json!(""), json!("   "), json!(5), json!(null)] {
+            assert_eq!(foco_de(&crudo(base(json!({ "titulo": malo.clone() })))), foco(None, None), "{malo}");
         }
         assert_eq!(foco_de(r#"{"hook_event_name":"Stop","cwd":"C:/r","pid":99}"#), None);
         assert_eq!(foco_de(r#"{"agente":"claude","pid":99}"#), None);
         assert_eq!(foco_de(r#"{"nota":"opencode","pid":99}"#), None);
         // Un payload de Claude Code que solo menciona opencode (cwd, texto) no llega al segundo parseo.
         assert_eq!(foco_de(r#"{"hook_event_name":"Stop","cwd":"C:/r/opencode","pid":99}"#), None);
-        assert_eq!(foco_de(r#"{"agente":"opencode","pid":99}"#), Some(Some(99)));
+        assert_eq!(foco_de(r#"{"agente":"opencode","pid":99}"#), foco(Some(99), None));
         for roto in ["", "{no", "null", "[\"opencode\"]", "opencode"] {
             assert_eq!(foco_de(roto), None, "{roto:?}");
         }

@@ -81,6 +81,14 @@ pub fn inicio_del_turno(transcript: &str) -> Option<i64> {
     pedido_que_abrio_el_turno(transcript).and_then(|l| parsear_iso_utc(l.get("timestamp")?.as_str()?))
 }
 
+/// El título que Claude Code le puso a la ventana (último `ai-title` del transcript), si lo escribió. mintty lo muestra
+/// con una marca adelante ("✳ ", "⠂ "); `origen::mismo_titulo` la ignora.
+pub fn titulo_del_transcript(transcript: &str) -> Option<String> {
+    let linea = lineas_validas(transcript).rev().find(|l| l.get("type").and_then(Value::as_str) == Some("ai-title"))?;
+    let titulo = linea.get("aiTitle").and_then(Value::as_str)?.trim();
+    (!titulo.is_empty()).then(|| titulo.to_string())
+}
+
 /// La línea que abrió el turno actual: el último pedido. Una sola definición para cuándo empezó y quién lo abrió.
 fn pedido_que_abrio_el_turno(transcript: &str) -> Option<Value> {
     lineas_validas(transcript).rev().find(es_pedido)
@@ -367,6 +375,31 @@ mod tests {
     fn transcript_con_bom_o_crlf_igual_se_lee() {
         let t = format!("\u{feff}{}\r\n{}\r\n", user(json!("pedido"), "2026-11-30T14:03:12Z"), asistente("2026-11-30T14:04:00Z"));
         assert_eq!(inicio_del_turno(&t), Some(T0));
+    }
+
+    // --- título de la ventana ---
+
+    #[test]
+    fn el_titulo_de_la_ventana_es_el_ultimo_ai_title() {
+        let t = unir(&[
+            r#"{"type":"ai-title","aiTitle":"Viejo","sessionId":"s"}"#.into(),
+            user(json!("pedido"), "2026-11-30T14:03:12Z"),
+            r#"{"type":"ai-title","aiTitle":"Nuevo título","sessionId":"s"}"#.into(),
+            "{roto".into(),
+        ]);
+        assert_eq!(titulo_del_transcript(&t), Some("Nuevo título".into()));
+    }
+
+    #[test]
+    fn sin_ai_title_o_con_titulo_vacio_es_desconocido() {
+        assert_eq!(titulo_del_transcript(""), None);
+        assert_eq!(titulo_del_transcript("{roto"), None);
+        let basura = unir(&[
+            r#"{"type":"ai-title"}"#.into(),
+            r#"{"type":"ai-title","aiTitle":"   "}"#.into(),
+            r#"{"type":"ai-title","aiTitle":5}"#.into(),
+        ]);
+        assert_eq!(titulo_del_transcript(&basura), None);
     }
 
     #[test]
