@@ -112,15 +112,9 @@ pub fn localizar(entrypoint: Option<&str>, desde_pid: Option<u32>, titulo_espera
     }
     // Git Bash: la ventana es de mintty y ningún ancestro llega a ella; se busca por el título del agente.
     let mintty = ventanas_de("mintty.exe");
-    if let Some(esperado) = titulo_esperado().filter(|t| !t.is_empty()) {
-        if let Some(ventana) = origen::ventana_por_titulo(&mintty, &esperado) {
-            return Origen::Ventana { hwnd: ventana.0, titulo: ventana.1 };
-        }
-    }
-    // Sin título que la identifique: con una sola ventana de Git Bash no hay dudas; con varias, no se adivina.
-    match mintty.as_slice() {
-        [(hwnd, titulo)] => Origen::Ventana { hwnd: *hwnd, titulo: titulo.clone() },
-        _ => Origen::Ninguno,
+    match origen::elegir_mintty(&mintty, titulo_esperado().as_deref()) {
+        Some((hwnd, titulo)) => Origen::Ventana { hwnd, titulo },
+        None => Origen::Ninguno,
     }
 }
 

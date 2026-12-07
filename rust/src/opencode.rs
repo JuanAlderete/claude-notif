@@ -59,6 +59,17 @@ pub fn foco_de(crudo: &str) -> Option<Foco> {
     Some(Foco { pid, titulo })
 }
 
+/// El título que opencode escribe en la ventana: `OC | ` + el título de la sesión, recortado a 40 caracteres
+/// (37 + `…`). Espeja el TUI de opencode 2.4.3; si opencode lo cambia, no coincide y queda el respaldo de una ventana.
+pub fn titulo_en_ventana(titulo: &str) -> String {
+    let unidades: Vec<u16> = titulo.encode_utf16().collect();
+    if unidades.len() > 40 {
+        format!("OC | {}…", String::from_utf16_lossy(&unidades[..37]))
+    } else {
+        format!("OC | {titulo}")
+    }
+}
+
 pub fn construir(entrada: &Value, ctx: &Contexto) -> Option<Construido> {
     let texto = |k: &str| entrada.get(k).and_then(Value::as_str).unwrap_or("");
     let numero = |k: &str| entrada.get(k).and_then(Value::as_u64);
@@ -390,8 +401,15 @@ mod tests {
     }
 
     #[test]
-    fn el_foco_toma_pid_y_titulo_solo_de_un_payload_de_opencode() {
-        let crudo = |v: Value| v.to_string();
+    fn el_titulo_de_opencode_es_el_de_la_ventana() {
+        assert_eq!(titulo_en_ventana("Arreglar el login"), "OC | Arreglar el login");
+        assert_eq!(titulo_en_ventana(&"x".repeat(40)), format!("OC | {}", "x".repeat(40)));
+        assert_eq!(titulo_en_ventana(&"x".repeat(41)), format!("OC | {}…", "x".repeat(37)));
+        assert_eq!(titulo_en_ventana("Notificaciones Claude/opencode con Git Bash"), "OC | Notificaciones Claude/opencode con Gi…");
+    }
+
+    #[test]
+    fn el_foco_toma_pid_y_titulo_solo_de_un_payload_de_opencode() {        let crudo = |v: Value| v.to_string();
         let foco = |pid, titulo: Option<&str>| Some(Foco { pid, titulo: titulo.map(str::to_string) });
         assert_eq!(foco_de(&crudo(base(json!({ "evento": "terminado", "pid": 1234, "titulo": "Mi sesión" })))), foco(Some(1234), Some("Mi sesión")));
         assert_eq!(foco_de(&crudo(base(json!({ "evento": "terminado" })))), foco(None, None), "opencode sin pid ni título");

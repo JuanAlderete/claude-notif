@@ -76,20 +76,19 @@ pub fn mismo_titulo(a: &str, b: &str) -> bool {
     !a.is_empty() && a == b
 }
 
-/// El título que opencode escribe en la ventana: `OC | ` + el título de la sesión, recortado a 40 caracteres
-/// (37 + `…`). Espeja el TUI de opencode 2.4.3; si opencode lo cambia, no coincide y queda el respaldo de una ventana.
-pub fn titulo_opencode(titulo: &str) -> String {
-    let unidades: Vec<u16> = titulo.encode_utf16().collect();
-    if unidades.len() > 40 {
-        format!("OC | {}…", String::from_utf16_lossy(&unidades[..37]))
-    } else {
-        format!("OC | {titulo}")
-    }
+/// La ventana cuyo título es el esperado (sin la marca/spinner ni el relleno), con el título tal como lo ve Windows.
+fn ventana_por_titulo(ventanas: &[(i64, String)], esperado: &str) -> Option<(i64, String)> {
+    ventanas.iter().find(|(_, titulo)| mismo_titulo(titulo, esperado)).cloned()
 }
 
-/// La ventana cuyo título es el esperado (sin la marca/spinner ni el relleno), con el título tal como lo ve Windows.
-pub fn ventana_por_titulo(ventanas: &[(i64, String)], esperado: &str) -> Option<(i64, String)> {
-    ventanas.iter().find(|(_, titulo)| mismo_titulo(titulo, esperado)).cloned()
+/// Entre las ventanas de Git Bash: la del título que el agente le puso; si ninguna coincide y hay una sola, esa.
+/// Con varias sin coincidencia no se adivina (el dueño eligió no llevar a la ventana equivocada).
+pub fn elegir_mintty(ventanas: &[(i64, String)], titulo_esperado: Option<&str>) -> Option<(i64, String)> {
+    let por_titulo = titulo_esperado.filter(|t| !t.is_empty()).and_then(|t| ventana_por_titulo(ventanas, t));
+    por_titulo.or_else(|| match ventanas {
+        [unica] => Some(unica.clone()),
+        _ => None,
+    })
 }
 
 // Modos de falla:
@@ -202,20 +201,12 @@ mod tests {
     }
 
     #[test]
-    fn el_titulo_de_opencode_es_el_de_la_ventana() {
-        assert_eq!(titulo_opencode("Arreglar el login"), "OC | Arreglar el login");
-        assert_eq!(titulo_opencode(&"x".repeat(40)), format!("OC | {}", "x".repeat(40)));
-        assert_eq!(titulo_opencode(&"x".repeat(41)), format!("OC | {}…", "x".repeat(37)));
-        assert_eq!(titulo_opencode("Notificaciones Claude/opencode con Git Bash"), "OC | Notificaciones Claude/opencode con Gi…");
-    }
-
-    #[test]
     fn la_ventana_se_encuentra_por_su_titulo() {
         let ventanas = [
             (1, "OC | Otra sesión".to_string()),
             (2, "OC | Notificaciones Claude/opencode con Gi…\u{a0}\u{a0}".to_string()),
         ];
-        let esperado = titulo_opencode("Notificaciones Claude/opencode con Git Bash");
+        let esperado = crate::opencode::titulo_en_ventana("Notificaciones Claude/opencode con Git Bash");
         assert_eq!(ventana_por_titulo(&ventanas, &esperado).map(|(h, _)| h), Some(2));
     }
 
@@ -232,5 +223,22 @@ mod tests {
         assert_eq!(ventana_por_titulo(&[(1, "Otra".into())], "Key"), None);
         assert_eq!(ventana_por_titulo(&[(1, String::new())], ""), None);
         assert_eq!(ventana_por_titulo(&[], "Key"), None);
+    }
+
+    #[test]
+    fn entre_las_ventanas_de_git_bash_gana_la_del_titulo() {
+        let ventanas = [(1, "OC | Otra".to_string()), (2, "✳ Key duplicada".to_string())];
+        assert_eq!(elegir_mintty(&ventanas, Some("Key duplicada")).map(|(h, _)| h), Some(2));
+    }
+
+    #[test]
+    fn sin_titulo_o_sin_coincidencia_va_a_la_unica_ventana() {
+        let una = [(9, "Otra".to_string())];
+        assert_eq!(elegir_mintty(&una, None).map(|(h, _)| h), Some(9));
+        assert_eq!(elegir_mintty(&una, Some("Nada")).map(|(h, _)| h), Some(9));
+        let dos = [(1, "a".to_string()), (2, "b".to_string())];
+        assert_eq!(elegir_mintty(&dos, Some("Nada")), None);
+        assert_eq!(elegir_mintty(&dos, None), None);
+        assert_eq!(elegir_mintty(&[], Some("x")), None);
     }
 }

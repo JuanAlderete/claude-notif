@@ -113,10 +113,12 @@ fn nuevo_id_pedido() -> u64 {
 }
 
 /// El título que Claude Code le puso a la ventana: el último `ai-title` de la cola del transcript.
+/// Se lee solo la cola: `ai-title` se reescribe en cada turno, así que las últimas 256 KiB lo tienen.
 fn titulo_de_la_ventana_claude(crudo: &str) -> Option<String> {
+    const COLA_TRANSCRIPT: u64 = 256 * 1024;
     let entrada: serde_json::Value = serde_json::from_str(crudo).ok()?;
     let ruta = entrada.get("transcript_path")?.as_str()?;
-    turno::titulo_del_transcript(&win::leer_cola(ruta, 256 * 1024)?)
+    turno::titulo_del_transcript(&win::leer_cola(ruta, COLA_TRANSCRIPT)?)
 }
 
 fn correr_hook() {
@@ -130,7 +132,7 @@ fn correr_hook() {
     let entrypoint = if foco.is_some() { None } else { std::env::var("CLAUDE_CODE_ENTRYPOINT").ok() };
     // El título de la ventana solo se calcula si la consola y los padres no alcanzaron (ver `localizar`).
     let titulo = || match &foco {
-        Some(f) => f.titulo.as_deref().map(origen::titulo_opencode),
+        Some(f) => f.titulo.as_deref().map(opencode::titulo_en_ventana),
         None => titulo_de_la_ventana_claude(&crudo),
     };
     let origen = win::ventana::localizar(entrypoint.as_deref(), foco.as_ref().and_then(|f| f.pid), &titulo);
