@@ -409,7 +409,8 @@ mod tests {
     }
 
     #[test]
-    fn el_foco_toma_pid_y_titulo_solo_de_un_payload_de_opencode() {        let crudo = |v: Value| v.to_string();
+    fn el_foco_toma_pid_y_titulo_solo_de_un_payload_de_opencode() {
+        let crudo = |v: Value| v.to_string();
         let foco = |pid, titulo: Option<&str>| Some(Foco { pid, titulo: titulo.map(str::to_string) });
         assert_eq!(foco_de(&crudo(base(json!({ "evento": "terminado", "pid": 1234, "titulo": "Mi sesión" })))), foco(Some(1234), Some("Mi sesión")));
         assert_eq!(foco_de(&crudo(base(json!({ "evento": "terminado" })))), foco(None, None), "opencode sin pid ni título");
