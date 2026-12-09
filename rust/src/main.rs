@@ -112,13 +112,15 @@ fn nuevo_id_pedido() -> u64 {
     nanos ^ (u64::from(std::process::id()) << 40)
 }
 
-/// El título que Claude Code le puso a la ventana: el último `ai-title` de la cola del transcript.
-/// Se lee solo la cola: `ai-title` se reescribe en cada turno, así que las últimas 256 KiB lo tienen.
+/// El título que Claude Code le puso a la ventana: el último `ai-title` del transcript.
+/// Se empieza por la cola (256 KiB): `ai-title` se reescribe en cada turno y casi siempre está ahí. Un turno con
+/// resultados grandes lo empuja más atrás, y entonces se sigue leyendo hacia atrás (revisión de #13).
 fn titulo_de_la_ventana_claude(crudo: &str) -> Option<String> {
     const COLA_TRANSCRIPT: u64 = 256 * 1024;
     let entrada: serde_json::Value = serde_json::from_str(crudo).ok()?;
     let ruta = entrada.get("transcript_path")?.as_str()?;
-    turno::titulo_del_transcript(&win::leer_cola(ruta, COLA_TRANSCRIPT)?)
+    let largo = std::fs::metadata(ruta).ok()?.len();
+    turno::titulo_leyendo_hacia_atras(&|max| Some((win::leer_cola(ruta, max)?, max >= largo)), COLA_TRANSCRIPT)
 }
 
 fn correr_hook() {

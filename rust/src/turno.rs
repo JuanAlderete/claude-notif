@@ -89,6 +89,22 @@ pub fn titulo_del_transcript(transcript: &str) -> Option<String> {
     (!titulo.is_empty()).then(|| titulo.to_string())
 }
 
+/// El último `ai-title`, leyendo la cola del transcript cada vez más grande (×4) hasta encontrarlo o haber leído todo.
+/// `leer(max)` da los últimos `max` bytes y si con eso ya se leyó el archivo entero.
+pub fn titulo_leyendo_hacia_atras(leer: &dyn Fn(u64) -> Option<(String, bool)>, primera: u64) -> Option<String> {
+    let mut max = primera.max(1);
+    loop {
+        let (cola, todo) = leer(max)?;
+        if let Some(titulo) = titulo_del_transcript(&cola) {
+            return Some(titulo);
+        }
+        if todo {
+            return None;
+        }
+        max = max.saturating_mul(4);
+    }
+}
+
 /// La línea que abrió el turno actual: el último pedido. Una sola definición para cuándo empezó y quién lo abrió.
 fn pedido_que_abrio_el_turno(transcript: &str) -> Option<Value> {
     lineas_validas(transcript).rev().find(es_pedido)
@@ -388,6 +404,58 @@ mod tests {
             "{roto".into(),
         ]);
         assert_eq!(titulo_del_transcript(&t), Some("Nuevo título".into()));
+    }
+
+    // #13 (revisión) · El título en turnos largos. Modos de falla:
+    // - BOUNDARY: el `ai-title` quedó más atrás de la primera cola -> hay que leer más.
+    // - ABSENT: no hay título en todo el archivo -> None, sin leer para siempre.
+    // - COSTO: con el título en la primera cola se lee una sola vez.
+    // - DEPENDENCY DOWN: leer falla -> None.
+    /// Un lector falso sobre un texto: los últimos `max` bytes, cortados en un salto de línea, y si se leyó todo.
+    fn lector<'a>(texto: &'a str, lecturas: &'a std::cell::Cell<u32>) -> impl Fn(u64) -> Option<(String, bool)> + 'a {
+        move |max| {
+            lecturas.set(lecturas.get() + 1);
+            let todo = max as usize >= texto.len();
+            let cola = if todo { texto } else { &texto[texto.len() - max as usize..] };
+            let cola = if todo { cola } else { cola.split_once('\n').map_or("", |(_, resto)| resto) };
+            Some((cola.to_string(), todo))
+        }
+    }
+    fn relleno(lineas: usize) -> Vec<String> {
+        (0..lineas).map(|i| format!(r#"{{"type":"assistant","n":{i},"texto":"{}"}}"#, "x".repeat(100))).collect()
+    }
+
+    #[test]
+    fn un_titulo_lejos_de_la_cola_se_encuentra_leyendo_mas() {
+        let mut lineas = vec![r#"{"type":"ai-title","aiTitle":"Lejano"}"#.to_string()];
+        lineas.extend(relleno(200));
+        let t = unir(&lineas);
+        let lecturas = std::cell::Cell::new(0);
+        assert_eq!(titulo_leyendo_hacia_atras(&lector(&t, &lecturas), 1024), Some("Lejano".into()));
+        assert!(lecturas.get() > 1);
+    }
+
+    #[test]
+    fn sin_titulo_en_todo_el_archivo_termina_sin_titulo() {
+        let t = unir(&relleno(200));
+        let lecturas = std::cell::Cell::new(0);
+        assert_eq!(titulo_leyendo_hacia_atras(&lector(&t, &lecturas), 1024), None);
+        assert!(lecturas.get() < 10, "leyó {} veces", lecturas.get());
+    }
+
+    #[test]
+    fn con_el_titulo_cerca_se_lee_una_sola_vez() {
+        let mut lineas = relleno(200);
+        lineas.push(r#"{"type":"ai-title","aiTitle":"Cerca"}"#.to_string());
+        let t = unir(&lineas);
+        let lecturas = std::cell::Cell::new(0);
+        assert_eq!(titulo_leyendo_hacia_atras(&lector(&t, &lecturas), 1024), Some("Cerca".into()));
+        assert_eq!(lecturas.get(), 1);
+    }
+
+    #[test]
+    fn si_leer_falla_no_hay_titulo() {
+        assert_eq!(titulo_leyendo_hacia_atras(&|_| None, 1024), None);
     }
 
     #[test]
