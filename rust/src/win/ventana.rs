@@ -106,22 +106,26 @@ pub fn localizar(entrypoint: Option<&str>, desde_pid: Option<u32>, titulo_espera
         .filter(|(_, (_, exe))| exe.eq_ignore_ascii_case("WindowsTerminal.exe"))
         .filter_map(|(p, _)| ventanas.get(p).and_then(|v| v.first().copied()))
         .collect();
-    let encontrado = origen::elegir(entrypoint, consola, &ancestros, &terminales);
-    if encontrado != Origen::Ninguno {
-        return encontrado;
-    }
-    // Git Bash: la ventana es de mintty y ningún ancestro llega a ella; se busca por el título del agente.
-    let mintty = ventanas_de("mintty.exe");
-    match origen::elegir_mintty(&mintty, titulo_esperado().as_deref()) {
-        Some((hwnd, titulo)) => Origen::Ventana { hwnd, titulo },
-        None => Origen::Ninguno,
-    }
+    // Git Bash: la ventana es de mintty y ningún ancestro llega a ella; se busca por el título del agente. `elegir` lo
+    // consulta antes que «la única Windows Terminal» y sólo si la consola y los padres no alcanzaron.
+    let en_git_bash = origen::corre_en_git_bash(
+        std::env::var("MSYSTEM").ok().as_deref(),
+        std::env::var("TERM_PROGRAM").ok().as_deref(),
+    );
+    let git_bash = || {
+        let mintty = ventanas_con("mintty.exe", &procs, &ventanas);
+        origen::elegir_mintty(&mintty, titulo_esperado().as_deref(), en_git_bash)
+    };
+    origen::elegir(entrypoint, consola, &ancestros, &terminales, &git_bash)
 }
 
 /// Ventanas principales de todos los procesos con ese ejecutable, con su título.
 pub fn ventanas_de(exe: &str) -> Vec<(i64, String)> {
-    let procs = procesos();
-    let ventanas = ventanas_por_proceso();
+    ventanas_con(exe, &procesos(), &ventanas_por_proceso())
+}
+
+/// Lo mismo, sobre un escaneo ya hecho: `localizar` no paga un segundo recorrido de procesos y ventanas.
+fn ventanas_con(exe: &str, procs: &HashMap<u32, (u32, String)>, ventanas: &HashMap<u32, Vec<i64>>) -> Vec<(i64, String)> {
     procs
         .iter()
         .filter(|(_, (_, e))| e.eq_ignore_ascii_case(exe))

@@ -47,7 +47,13 @@ pub fn cadena_de_padres(propio: u32, dado: Option<u32>, procs: &HashMap<u32, (u3
     ancestros
 }
 
-pub fn elegir(entrypoint: Option<&str>, consola: Option<(i64, String)>, ancestros: &[Ancestro], terminales: &[i64]) -> Origen {
+pub fn elegir(
+    entrypoint: Option<&str>,
+    consola: Option<(i64, String)>,
+    ancestros: &[Ancestro],
+    terminales: &[i64],
+    git_bash: &dyn Fn() -> Option<(i64, String)>,
+) -> Origen {
     let es = |a: &Ancestro, exe: &str| a.exe.eq_ignore_ascii_case(exe);
     if entrypoint == Some("claude-vscode") || ancestros.iter().any(|a| es(a, "Code.exe")) {
         return Origen::Vscode;
@@ -55,14 +61,17 @@ pub fn elegir(entrypoint: Option<&str>, consola: Option<(i64, String)>, ancestro
     if let Some((hwnd, titulo)) = consola {
         return Origen::Ventana { hwnd, titulo };
     }
-    let padre_con_ventana = ancestros.iter().filter(|a| !es(a, "explorer.exe")).find_map(|a| a.ventana);
-    let unica_terminal = match terminales {
-        [hwnd] => Some(*hwnd),
-        _ => None,
-    };
-    match padre_con_ventana.or(unica_terminal) {
-        Some(hwnd) => Origen::Ventana { hwnd, titulo: String::new() },
-        None => Origen::Ninguno,
+    if let Some(hwnd) = ancestros.iter().filter(|a| !es(a, "explorer.exe")).find_map(|a| a.ventana) {
+        return Origen::Ventana { hwnd, titulo: String::new() };
+    }
+    // Git Bash va antes que «la única Windows Terminal»: con una terminal cualquiera abierta, el chat de mintty
+    // terminaba en ella sin que su título se mirara nunca. Se consulta recién acá porque leer el título cuesta.
+    if let Some((hwnd, titulo)) = git_bash() {
+        return Origen::Ventana { hwnd, titulo };
+    }
+    match terminales {
+        [hwnd] => Origen::Ventana { hwnd: *hwnd, titulo: String::new() },
+        _ => Origen::Ninguno,
     }
 }
 
@@ -76,19 +85,47 @@ pub fn mismo_titulo(a: &str, b: &str) -> bool {
     !a.is_empty() && a == b
 }
 
-/// La ventana cuyo título es el esperado (sin la marca/spinner ni el relleno), con el título tal como lo ve Windows.
-fn ventana_por_titulo(ventanas: &[(i64, String)], esperado: &str) -> Option<(i64, String)> {
-    ventanas.iter().find(|(_, titulo)| mismo_titulo(titulo, esperado)).cloned()
+/// ¿La ventana tiene el título esperado? Si el esperado termina en «…» (opencode lo recorta), alcanza con que la
+/// ventana empiece igual: así no depende del corte exacto de cada versión de opencode.
+fn coincide(titulo: &str, esperado: &str) -> bool {
+    match esperado.strip_suffix('…') {
+        Some(comienzo) => {
+            let comienzo = sin_marca(comienzo);
+            !comienzo.is_empty() && sin_marca(titulo).starts_with(comienzo)
+        }
+        None => mismo_titulo(titulo, esperado),
+    }
 }
 
-/// Entre las ventanas de Git Bash: la del título que el agente le puso; si ninguna coincide y hay una sola, esa.
-/// Con varias sin coincidencia no se adivina (el dueño eligió no llevar a la ventana equivocada).
-pub fn elegir_mintty(ventanas: &[(i64, String)], titulo_esperado: Option<&str>) -> Option<(i64, String)> {
-    let por_titulo = titulo_esperado.filter(|t| !t.is_empty()).and_then(|t| ventana_por_titulo(ventanas, t));
-    por_titulo.or_else(|| match ventanas {
-        [unica] => Some(unica.clone()),
+/// La ÚNICA ventana con el título esperado, con el título tal como lo ve Windows. Si coinciden varias no se elige
+/// ninguna: el orden de la lista sale de un HashMap, así que "la primera" sería al azar.
+fn ventana_por_titulo(ventanas: &[(i64, String)], esperado: &str) -> Option<(i64, String)> {
+    let mut iguales = ventanas.iter().filter(|(_, titulo)| coincide(titulo, esperado));
+    match (iguales.next(), iguales.next()) {
+        (Some(ventana), None) => Some(ventana.clone()),
         _ => None,
-    })
+    }
+}
+
+/// Entre las ventanas de Git Bash: la del título que el agente le puso. Si coinciden varias, ninguna. Si no coincide
+/// ninguna y hay una sola, esa, pero sólo si el agente corre en Git Bash (`en_git_bash`): si no, sería la ventana de
+/// otro. Con varias sin coincidencia no se adivina (el dueño eligió no llevar a la ventana equivocada).
+pub fn elegir_mintty(ventanas: &[(i64, String)], titulo_esperado: Option<&str>, en_git_bash: bool) -> Option<(i64, String)> {
+    if let Some(t) = titulo_esperado.filter(|t| !t.is_empty()) {
+        if ventanas.iter().any(|(_, titulo)| coincide(titulo, t)) {
+            return ventana_por_titulo(ventanas, t);
+        }
+    }
+    match ventanas {
+        [unica] if en_git_bash => Some(unica.clone()),
+        _ => None,
+    }
+}
+
+/// ¿El agente corre en Git Bash? Lo dice el entorno que hereda el hook: Git Bash pone `MSYSTEM` (MINGW64, ...) y
+/// mintty, `TERM_PROGRAM=mintty`.
+pub fn corre_en_git_bash(msystem: Option<&str>, term_program: Option<&str>) -> bool {
+    msystem.is_some_and(|m| !m.is_empty()) || term_program.is_some_and(|t| t.eq_ignore_ascii_case("mintty"))
 }
 
 // Modos de falla:
@@ -159,36 +196,64 @@ mod tests {
 
     #[test]
     fn la_extension_de_vscode_gana_siempre() {
-        assert_eq!(elegir(Some("claude-vscode"), Some((5, "x".into())), &[a("WindowsTerminal.exe", Some(7))], &[7]), Origen::Vscode);
+        assert_eq!(elegir(Some("claude-vscode"), Some((5, "x".into())), &[a("WindowsTerminal.exe", Some(7))], &[7], &|| None), Origen::Vscode);
     }
 
     #[test]
     fn vscode_entre_los_padres_es_su_terminal_integrada() {
-        assert_eq!(elegir(Some("cli"), Some((5, "x".into())), &[a("bash.exe", None), a("Code.exe", Some(3))], &[]), Origen::Vscode);
+        assert_eq!(elegir(Some("cli"), Some((5, "x".into())), &[a("bash.exe", None), a("Code.exe", Some(3))], &[], &|| None), Origen::Vscode);
     }
 
     #[test]
     fn la_consola_da_la_ventana_y_la_pestana() {
-        let o = elegir(Some("cli"), Some((5, "⠂ Notificaciones".into())), &[a("WindowsTerminal.exe", Some(7))], &[7]);
+        let o = elegir(Some("cli"), Some((5, "⠂ Notificaciones".into())), &[a("WindowsTerminal.exe", Some(7))], &[7], &|| None);
         assert_eq!(o, Origen::Ventana { hwnd: 5, titulo: "⠂ Notificaciones".into() });
     }
 
     #[test]
     fn sin_consola_sube_hasta_el_primer_padre_con_ventana() {
         let cadena = [a("claude-notif.exe", None), a("powershell.exe", None), a("WindowsTerminal.exe", Some(7)), a("explorer.exe", Some(1))];
-        assert_eq!(elegir(Some("cli"), None, &cadena, &[7, 8]), Origen::Ventana { hwnd: 7, titulo: String::new() });
+        assert_eq!(elegir(Some("cli"), None, &cadena, &[7, 8], &|| None), Origen::Ventana { hwnd: 7, titulo: String::new() });
     }
 
     #[test]
     fn el_escritorio_no_cuenta_como_terminal() {
-        assert_eq!(elegir(Some("cli"), None, &[a("cmd.exe", None), a("explorer.exe", Some(1))], &[9]), Origen::Ventana { hwnd: 9, titulo: String::new() });
-        assert_eq!(elegir(None, None, &[a("EXPLORER.EXE", Some(1))], &[]), Origen::Ninguno);
+        assert_eq!(elegir(Some("cli"), None, &[a("cmd.exe", None), a("explorer.exe", Some(1))], &[9], &|| None), Origen::Ventana { hwnd: 9, titulo: String::new() });
+        assert_eq!(elegir(None, None, &[a("EXPLORER.EXE", Some(1))], &[], &|| None), Origen::Ninguno);
     }
 
     #[test]
     fn sin_pistas_y_varias_terminales_no_adivina() {
-        assert_eq!(elegir(Some("cli"), None, &[a("claude.exe", None)], &[9, 10]), Origen::Ninguno);
-        assert_eq!(elegir(None, None, &[], &[]), Origen::Ninguno);
+        assert_eq!(elegir(Some("cli"), None, &[a("claude.exe", None)], &[9, 10], &|| None), Origen::Ninguno);
+        assert_eq!(elegir(None, None, &[], &[], &|| None), Origen::Ninguno);
+    }
+
+    // #13 · El orden: consola, padre con ventana, Git Bash por título, y recién al final la única Windows Terminal.
+    // Modos de falla:
+    // - ORDER: con una Windows Terminal abierta, el chat de Git Bash terminaba en ella (el título nunca se miraba).
+    // - LAZY: si la consola o un padre ya alcanzan, no se paga la lectura del título.
+    // - ABSENT: sin Git Bash, sigue la única Windows Terminal como antes.
+    #[test]
+    fn la_ventana_de_git_bash_gana_a_la_unica_windows_terminal() {
+        let git_bash = || Some((3, "✳ Chat".to_string()));
+        assert_eq!(elegir(Some("cli"), None, &[a("claude.exe", None)], &[7], &git_bash), Origen::Ventana { hwnd: 3, titulo: "✳ Chat".into() });
+    }
+
+    #[test]
+    fn sin_git_bash_sigue_la_unica_windows_terminal() {
+        assert_eq!(elegir(Some("cli"), None, &[a("claude.exe", None)], &[7], &|| None), Origen::Ventana { hwnd: 7, titulo: String::new() });
+    }
+
+    #[test]
+    fn con_consola_o_padre_con_ventana_no_se_busca_en_git_bash() {
+        let llamadas = std::cell::Cell::new(0);
+        let git_bash = || {
+            llamadas.set(llamadas.get() + 1);
+            Some((3, "x".to_string()))
+        };
+        assert_eq!(elegir(Some("cli"), Some((5, "t".into())), &[], &[7], &git_bash), Origen::Ventana { hwnd: 5, titulo: "t".into() });
+        assert_eq!(elegir(Some("cli"), None, &[a("WindowsTerminal.exe", Some(8))], &[7], &git_bash), Origen::Ventana { hwnd: 8, titulo: String::new() });
+        assert_eq!(llamadas.get(), 0);
     }
 
     #[test]
@@ -228,17 +293,57 @@ mod tests {
     #[test]
     fn entre_las_ventanas_de_git_bash_gana_la_del_titulo() {
         let ventanas = [(1, "OC | Otra".to_string()), (2, "✳ Key duplicada".to_string())];
-        assert_eq!(elegir_mintty(&ventanas, Some("Key duplicada")).map(|(h, _)| h), Some(2));
+        assert_eq!(elegir_mintty(&ventanas, Some("Key duplicada"), true).map(|(h, _)| h), Some(2));
+    }
+
+    // Modos de falla de elegir_mintty (#13, revisión):
+    // - DUPLICATE: dos ventanas con el mismo título -> se elegía cualquiera (orden de un HashMap).
+    // - DENIED: sin coincidencia, «la única ventana de Git Bash» aunque el chat no corra en Git Bash.
+    // - WRONG SHAPE: el título de opencode recortado con «…» se encuentra por su comienzo.
+    #[test]
+    fn dos_ventanas_con_el_mismo_titulo_no_eligen_ninguna() {
+        let ventanas = [(1, "✳ Chat".to_string()), (2, "⠂ Chat".to_string())];
+        assert_eq!(elegir_mintty(&ventanas, Some("Chat"), true), None);
+    }
+
+    #[test]
+    fn fuera_de_git_bash_no_salta_a_la_unica_ventana() {
+        let una = [(9, "Otra".to_string())];
+        assert_eq!(elegir_mintty(&una, Some("Nada"), false), None);
+        assert_eq!(elegir_mintty(&una, None, false), None);
+    }
+
+    #[test]
+    fn fuera_de_git_bash_el_titulo_exacto_igual_vale() {
+        let ventanas = [(1, "Otra".to_string()), (2, "✳ Chat".to_string())];
+        assert_eq!(elegir_mintty(&ventanas, Some("Chat"), false).map(|(h, _)| h), Some(2));
+    }
+
+    #[test]
+    fn el_titulo_recortado_de_opencode_se_encuentra_por_su_comienzo() {
+        let ventanas = [(1, "OC | Otra cosa".to_string()), (2, "OC | Notificaciones Claude/opencode con Git Bash".to_string())];
+        assert_eq!(elegir_mintty(&ventanas, Some("OC | Notificaciones Claude/opencode con Gi…"), false).map(|(h, _)| h), Some(2));
+        // Dos que empiezan igual: no se adivina.
+        let dos = [(1, "OC | Notificaciones A".to_string()), (2, "OC | Notificaciones B".to_string())];
+        assert_eq!(elegir_mintty(&dos, Some("OC | Notificaciones…"), true), None);
+    }
+
+    #[test]
+    fn git_bash_se_reconoce_por_su_entorno() {
+        assert!(corre_en_git_bash(Some("MINGW64"), None));
+        assert!(corre_en_git_bash(None, Some("mintty")));
+        assert!(!corre_en_git_bash(None, None));
+        assert!(!corre_en_git_bash(Some(""), Some("vscode")));
     }
 
     #[test]
     fn sin_titulo_o_sin_coincidencia_va_a_la_unica_ventana() {
         let una = [(9, "Otra".to_string())];
-        assert_eq!(elegir_mintty(&una, None).map(|(h, _)| h), Some(9));
-        assert_eq!(elegir_mintty(&una, Some("Nada")).map(|(h, _)| h), Some(9));
+        assert_eq!(elegir_mintty(&una, None, true).map(|(h, _)| h), Some(9));
+        assert_eq!(elegir_mintty(&una, Some("Nada"), true).map(|(h, _)| h), Some(9));
         let dos = [(1, "a".to_string()), (2, "b".to_string())];
-        assert_eq!(elegir_mintty(&dos, Some("Nada")), None);
-        assert_eq!(elegir_mintty(&dos, None), None);
-        assert_eq!(elegir_mintty(&[], Some("x")), None);
+        assert_eq!(elegir_mintty(&dos, Some("Nada"), true), None);
+        assert_eq!(elegir_mintty(&dos, None, true), None);
+        assert_eq!(elegir_mintty(&[], Some("x"), true), None);
     }
 }
