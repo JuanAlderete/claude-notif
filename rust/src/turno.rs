@@ -91,9 +91,12 @@ pub fn titulo_del_transcript(transcript: &str) -> Option<String> {
 
 /// El último `ai-title`, leyendo la cola del transcript cada vez más grande (×4) hasta encontrarlo o haber leído todo.
 /// `leer(max)` da los últimos `max` bytes y si con eso ya se leyó el archivo entero.
-pub fn titulo_leyendo_hacia_atras(leer: &dyn Fn(u64) -> Option<(String, bool)>, primera: u64) -> Option<String> {
-    let mut max = primera.max(1);
-    loop {
+/// No lee más de `tope` bytes: sin `ai-title` en un transcript enorme, cada aviso leería el archivo entero.
+pub fn titulo_leyendo_hacia_atras(leer: &dyn Fn(u64) -> Option<(String, bool)>, primera: u64, tope: u64) -> Option<String> {
+    // Los tamaños a leer: `primera`, ×4, ... hasta `tope` inclusive. Es una serie finita por construcción: el
+    // recorrido no puede quedar leyendo para siempre aunque el archivo no termine nunca de entrar.
+    let tamanos = std::iter::successors(Some(primera.max(1).min(tope)), |&max| (max < tope).then(|| max.saturating_mul(4).min(tope)));
+    for max in tamanos {
         let (cola, todo) = leer(max)?;
         if let Some(titulo) = titulo_del_transcript(&cola) {
             return Some(titulo);
@@ -101,8 +104,8 @@ pub fn titulo_leyendo_hacia_atras(leer: &dyn Fn(u64) -> Option<(String, bool)>, 
         if todo {
             return None;
         }
-        max = max.saturating_mul(4);
     }
+    None
 }
 
 /// La línea que abrió el turno actual: el último pedido. Una sola definición para cuándo empezó y quién lo abrió.
@@ -415,6 +418,8 @@ mod tests {
     fn lector<'a>(texto: &'a str, lecturas: &'a std::cell::Cell<u32>) -> impl Fn(u64) -> Option<(String, bool)> + 'a {
         move |max| {
             lecturas.set(lecturas.get() + 1);
+            // Una regresión que no termine tiene que dar rojo, no colgar la suite.
+            assert!(lecturas.get() <= 100, "la lectura hacia atrás no termina");
             let todo = max as usize >= texto.len();
             let cola = if todo { texto } else { &texto[texto.len() - max as usize..] };
             let cola = if todo { cola } else { cola.split_once('\n').map_or("", |(_, resto)| resto) };
@@ -431,7 +436,7 @@ mod tests {
         lineas.extend(relleno(200));
         let t = unir(&lineas);
         let lecturas = std::cell::Cell::new(0);
-        assert_eq!(titulo_leyendo_hacia_atras(&lector(&t, &lecturas), 1024), Some("Lejano".into()));
+        assert_eq!(titulo_leyendo_hacia_atras(&lector(&t, &lecturas), 1024, u64::MAX), Some("Lejano".into()));
         assert!(lecturas.get() > 1);
     }
 
@@ -439,7 +444,7 @@ mod tests {
     fn sin_titulo_en_todo_el_archivo_termina_sin_titulo() {
         let t = unir(&relleno(200));
         let lecturas = std::cell::Cell::new(0);
-        assert_eq!(titulo_leyendo_hacia_atras(&lector(&t, &lecturas), 1024), None);
+        assert_eq!(titulo_leyendo_hacia_atras(&lector(&t, &lecturas), 1024, u64::MAX), None);
         assert!(lecturas.get() < 10, "leyó {} veces", lecturas.get());
     }
 
@@ -449,13 +454,29 @@ mod tests {
         lineas.push(r#"{"type":"ai-title","aiTitle":"Cerca"}"#.to_string());
         let t = unir(&lineas);
         let lecturas = std::cell::Cell::new(0);
-        assert_eq!(titulo_leyendo_hacia_atras(&lector(&t, &lecturas), 1024), Some("Cerca".into()));
+        assert_eq!(titulo_leyendo_hacia_atras(&lector(&t, &lecturas), 1024, u64::MAX), Some("Cerca".into()));
         assert_eq!(lecturas.get(), 1);
     }
 
     #[test]
+    fn la_lectura_hacia_atras_tiene_tope() {
+        // Sin `ai-title` en un transcript enorme, cada aviso leería el archivo entero: se corta en el tope.
+        let mut lineas = vec![r#"{"type":"ai-title","aiTitle":"Lejano"}"#.to_string()];
+        lineas.extend(relleno(400));
+        let t = unir(&lineas);
+        let leido = std::cell::Cell::new(0u64);
+        let lecturas = std::cell::Cell::new(0);
+        let leer = |max: u64| {
+            leido.set(leido.get().max(max));
+            lector(&t, &lecturas)(max)
+        };
+        assert_eq!(titulo_leyendo_hacia_atras(&leer, 1024, 4096), None);
+        assert!(leido.get() <= 4096, "leyó hasta {} bytes", leido.get());
+    }
+
+    #[test]
     fn si_leer_falla_no_hay_titulo() {
-        assert_eq!(titulo_leyendo_hacia_atras(&|_| None, 1024), None);
+        assert_eq!(titulo_leyendo_hacia_atras(&|_| None, 1024, u64::MAX), None);
     }
 
     #[test]

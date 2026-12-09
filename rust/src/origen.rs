@@ -110,7 +110,13 @@ fn ventana_por_titulo(ventanas: &[(i64, String)], esperado: &str) -> Option<(i64
 /// Entre las ventanas de Git Bash: la del título que el agente le puso. Si coinciden varias, ninguna. Si no coincide
 /// ninguna y hay una sola, esa, pero sólo si el agente corre en Git Bash (`en_git_bash`): si no, sería la ventana de
 /// otro. Con varias sin coincidencia no se adivina (el dueño eligió no llevar a la ventana equivocada).
-pub fn elegir_mintty(ventanas: &[(i64, String)], titulo_esperado: Option<&str>, en_git_bash: bool) -> Option<(i64, String)> {
+pub fn elegir_mintty(ventanas: &[(i64, String)], titulo_esperado: &dyn Fn() -> Option<String>, en_git_bash: bool) -> Option<(i64, String)> {
+    // Leer el título cuesta (el transcript): sin ninguna ventana de mintty no hay nada que comparar.
+    if ventanas.is_empty() {
+        return None;
+    }
+    let titulo_esperado = titulo_esperado();
+    let titulo_esperado = titulo_esperado.as_deref();
     // Si coinciden varias, `ventana_por_titulo` da None y hay al menos dos ventanas: el salto a «la única» no aplica.
     let por_titulo = titulo_esperado.filter(|t| !t.is_empty()).and_then(|t| ventana_por_titulo(ventanas, t));
     por_titulo.or_else(|| match ventanas {
@@ -119,10 +125,11 @@ pub fn elegir_mintty(ventanas: &[(i64, String)], titulo_esperado: Option<&str>, 
     })
 }
 
-/// ¿El agente corre en Git Bash? Lo dice el entorno que hereda el hook: Git Bash pone `MSYSTEM` (MINGW64, ...) y
-/// mintty, `TERM_PROGRAM=mintty`.
-pub fn corre_en_git_bash(msystem: Option<&str>, term_program: Option<&str>) -> bool {
-    msystem.is_some_and(|m| !m.is_empty()) || term_program.is_some_and(|t| t.eq_ignore_ascii_case("mintty"))
+/// ¿El agente corre en una ventana de Git Bash (mintty)? Lo dice `TERM_PROGRAM=mintty`, que pone la terminal y hereda
+/// el hook. `MSYSTEM` NO sirve: el `bash.exe` de Git la define por su cuenta (medido: UCRT64 sin que nadie la ponga),
+/// también cuando Claude Code lo usa para correr el hook desde Windows Terminal.
+pub fn corre_en_git_bash(term_program: Option<&str>) -> bool {
+    term_program.is_some_and(|t| t.eq_ignore_ascii_case("mintty"))
 }
 
 // Modos de falla:
@@ -290,7 +297,7 @@ mod tests {
     #[test]
     fn entre_las_ventanas_de_git_bash_gana_la_del_titulo() {
         let ventanas = [(1, "OC | Otra".to_string()), (2, "✳ Key duplicada".to_string())];
-        assert_eq!(elegir_mintty(&ventanas, Some("Key duplicada"), true).map(|(h, _)| h), Some(2));
+        assert_eq!(elegir_mintty(&ventanas, &|| Some("Key duplicada".into()), true).map(|(h, _)| h), Some(2));
     }
 
     // Modos de falla de elegir_mintty (#13, revisión):
@@ -300,47 +307,62 @@ mod tests {
     #[test]
     fn dos_ventanas_con_el_mismo_titulo_no_eligen_ninguna() {
         let ventanas = [(1, "✳ Chat".to_string()), (2, "⠂ Chat".to_string())];
-        assert_eq!(elegir_mintty(&ventanas, Some("Chat"), true), None);
+        assert_eq!(elegir_mintty(&ventanas, &|| Some("Chat".into()), true), None);
     }
 
     #[test]
     fn fuera_de_git_bash_no_salta_a_la_unica_ventana() {
         let una = [(9, "Otra".to_string())];
-        assert_eq!(elegir_mintty(&una, Some("Nada"), false), None);
-        assert_eq!(elegir_mintty(&una, None, false), None);
+        assert_eq!(elegir_mintty(&una, &|| Some("Nada".into()), false), None);
+        assert_eq!(elegir_mintty(&una, &|| None, false), None);
     }
 
     #[test]
     fn fuera_de_git_bash_el_titulo_exacto_igual_vale() {
         let ventanas = [(1, "Otra".to_string()), (2, "✳ Chat".to_string())];
-        assert_eq!(elegir_mintty(&ventanas, Some("Chat"), false).map(|(h, _)| h), Some(2));
+        assert_eq!(elegir_mintty(&ventanas, &|| Some("Chat".into()), false).map(|(h, _)| h), Some(2));
     }
 
     #[test]
     fn el_titulo_recortado_de_opencode_se_encuentra_por_su_comienzo() {
         let ventanas = [(1, "OC | Otra cosa".to_string()), (2, "OC | Notificaciones Claude/opencode con Git Bash".to_string())];
-        assert_eq!(elegir_mintty(&ventanas, Some("OC | Notificaciones Claude/opencode con Gi…"), false).map(|(h, _)| h), Some(2));
+        assert_eq!(elegir_mintty(&ventanas, &|| Some("OC | Notificaciones Claude/opencode con Gi…".into()), false).map(|(h, _)| h), Some(2));
         // Dos que empiezan igual: no se adivina.
         let dos = [(1, "OC | Notificaciones A".to_string()), (2, "OC | Notificaciones B".to_string())];
-        assert_eq!(elegir_mintty(&dos, Some("OC | Notificaciones…"), true), None);
+        assert_eq!(elegir_mintty(&dos, &|| Some("OC | Notificaciones…".into()), true), None);
+    }
+
+    #[test]
+    fn sin_ventanas_de_git_bash_no_se_lee_el_titulo() {
+        // Leer el título cuesta (el transcript): sin ninguna ventana de mintty no hay nada que comparar.
+        let lecturas = std::cell::Cell::new(0);
+        let titulo = || {
+            lecturas.set(lecturas.get() + 1);
+            Some("Chat".to_string())
+        };
+        assert_eq!(elegir_mintty(&[], &titulo, true), None);
+        assert_eq!(lecturas.get(), 0);
     }
 
     #[test]
     fn git_bash_se_reconoce_por_su_entorno() {
-        assert!(corre_en_git_bash(Some("MINGW64"), None));
-        assert!(corre_en_git_bash(None, Some("mintty")));
-        assert!(!corre_en_git_bash(None, None));
-        assert!(!corre_en_git_bash(Some(""), Some("vscode")));
+        // El bash.exe de Git pone MSYSTEM por su cuenta (medido: UCRT64 sin que nadie lo defina), también cuando
+        // Claude Code lo usa para correr el hook desde Windows Terminal: no prueba que el chat esté en mintty.
+        assert!(corre_en_git_bash(Some("mintty")));
+        assert!(corre_en_git_bash(Some("MINTTY")));
+        assert!(!corre_en_git_bash(None));
+        assert!(!corre_en_git_bash(Some("")));
+        assert!(!corre_en_git_bash(Some("vscode")));
     }
 
     #[test]
     fn sin_titulo_o_sin_coincidencia_va_a_la_unica_ventana() {
         let una = [(9, "Otra".to_string())];
-        assert_eq!(elegir_mintty(&una, None, true).map(|(h, _)| h), Some(9));
-        assert_eq!(elegir_mintty(&una, Some("Nada"), true).map(|(h, _)| h), Some(9));
+        assert_eq!(elegir_mintty(&una, &|| None, true).map(|(h, _)| h), Some(9));
+        assert_eq!(elegir_mintty(&una, &|| Some("Nada".into()), true).map(|(h, _)| h), Some(9));
         let dos = [(1, "a".to_string()), (2, "b".to_string())];
-        assert_eq!(elegir_mintty(&dos, Some("Nada"), true), None);
-        assert_eq!(elegir_mintty(&dos, None, true), None);
-        assert_eq!(elegir_mintty(&[], Some("x"), true), None);
+        assert_eq!(elegir_mintty(&dos, &|| Some("Nada".into()), true), None);
+        assert_eq!(elegir_mintty(&dos, &|| None, true), None);
+        assert_eq!(elegir_mintty(&[], &|| Some("x".into()), true), None);
     }
 }

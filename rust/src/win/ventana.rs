@@ -108,13 +108,10 @@ pub fn localizar(entrypoint: Option<&str>, desde_pid: Option<u32>, titulo_espera
         .collect();
     // Git Bash: la ventana es de mintty y ningún ancestro llega a ella; se busca por el título del agente. `elegir` lo
     // consulta antes que «la única Windows Terminal» y sólo si la consola y los padres no alcanzaron.
-    let en_git_bash = origen::corre_en_git_bash(
-        std::env::var("MSYSTEM").ok().as_deref(),
-        std::env::var("TERM_PROGRAM").ok().as_deref(),
-    );
+    let en_git_bash = origen::corre_en_git_bash(std::env::var("TERM_PROGRAM").ok().as_deref());
     let git_bash = || {
         let mintty = ventanas_con("mintty.exe", &procs, &ventanas);
-        origen::elegir_mintty(&mintty, titulo_esperado().as_deref(), en_git_bash)
+        origen::elegir_mintty(&mintty, titulo_esperado, en_git_bash)
     };
     origen::elegir(entrypoint, consola, &ancestros, &terminales, &git_bash)
 }
