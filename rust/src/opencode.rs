@@ -59,15 +59,23 @@ pub fn foco_de(crudo: &str) -> Option<Foco> {
     Some(Foco { pid, titulo })
 }
 
-/// El título que opencode escribe en la ventana: `OC | ` + el título de la sesión, recortado a 40 caracteres
-/// (37 + `…`). Espeja el TUI de opencode 2.4.3; si opencode lo cambia, no coincide y queda el respaldo de una ventana.
+/// El título que opencode escribe en la ventana: `OC | ` + el título de la sesión, recortado a 40 unidades UTF-16
+/// (hasta 37 + `…`). Espeja el TUI de opencode 2.4.3. El corte cae siempre entre caracteres enteros: partir un emoji
+/// daría U+FFFD, que ninguna ventana muestra. Si opencode corta distinto, el «…» final hace que la ventana se busque
+/// por el comienzo (`origen::elegir_mintty`).
 pub fn titulo_en_ventana(titulo: &str) -> String {
-    let unidades: Vec<u16> = titulo.encode_utf16().collect();
-    if unidades.len() > 40 {
-        format!("OC | {}…", String::from_utf16_lossy(&unidades[..37]))
-    } else {
-        format!("OC | {titulo}")
+    if titulo.encode_utf16().count() <= 40 {
+        return format!("OC | {titulo}");
     }
+    let mut unidades = 0;
+    let recortado: String = titulo
+        .chars()
+        .take_while(|c| {
+            unidades += c.len_utf16();
+            unidades <= 37
+        })
+        .collect();
+    format!("OC | {recortado}…")
 }
 
 pub fn construir(entrada: &Value, ctx: &Contexto) -> Option<Construido> {
@@ -406,6 +414,15 @@ mod tests {
         assert_eq!(titulo_en_ventana(&"x".repeat(40)), format!("OC | {}", "x".repeat(40)));
         assert_eq!(titulo_en_ventana(&"x".repeat(41)), format!("OC | {}…", "x".repeat(37)));
         assert_eq!(titulo_en_ventana("Notificaciones Claude/opencode con Git Bash"), "OC | Notificaciones Claude/opencode con Gi…");
+    }
+
+    #[test]
+    fn el_recorte_no_parte_un_emoji() {
+        // #13 (revisión): un emoji en las unidades 36-37 quedaba partido y salía U+FFFD, que ninguna ventana muestra.
+        let titulo = format!("{}😀{}", "x".repeat(36), "y".repeat(5));
+        let r = titulo_en_ventana(&titulo);
+        assert!(!r.contains('\u{FFFD}'), "{r}");
+        assert_eq!(r, format!("OC | {}…", "x".repeat(36)));
     }
 
     #[test]
