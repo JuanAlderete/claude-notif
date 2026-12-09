@@ -81,6 +81,33 @@ pub fn inicio_del_turno(transcript: &str) -> Option<i64> {
     pedido_que_abrio_el_turno(transcript).and_then(|l| parsear_iso_utc(l.get("timestamp")?.as_str()?))
 }
 
+/// El título que Claude Code le puso a la ventana (último `ai-title` del transcript), si lo escribió. mintty lo muestra
+/// con una marca adelante ("✳ ", "⠂ "); `origen::mismo_titulo` la ignora.
+pub fn titulo_del_transcript(transcript: &str) -> Option<String> {
+    let linea = lineas_validas(transcript).rev().find(|l| l.get("type").and_then(Value::as_str) == Some("ai-title"))?;
+    let titulo = linea.get("aiTitle").and_then(Value::as_str)?.trim();
+    (!titulo.is_empty()).then(|| titulo.to_string())
+}
+
+/// El último `ai-title`, leyendo la cola del transcript cada vez más grande (×4) hasta encontrarlo o haber leído todo.
+/// `leer(max)` da los últimos `max` bytes y si con eso ya se leyó el archivo entero.
+/// No lee más de `tope` bytes: sin `ai-title` en un transcript enorme, cada aviso leería el archivo entero.
+pub fn titulo_leyendo_hacia_atras(leer: &dyn Fn(u64) -> Option<(String, bool)>, primera: u64, tope: u64) -> Option<String> {
+    // Los tamaños a leer: `primera`, ×4, ... hasta `tope` inclusive. Es una serie finita por construcción: el
+    // recorrido no puede quedar leyendo para siempre aunque el archivo no termine nunca de entrar.
+    let tamanos = std::iter::successors(Some(primera.max(1).min(tope)), |&max| (max < tope).then(|| max.saturating_mul(4).min(tope)));
+    for max in tamanos {
+        let (cola, todo) = leer(max)?;
+        if let Some(titulo) = titulo_del_transcript(&cola) {
+            return Some(titulo);
+        }
+        if todo {
+            return None;
+        }
+    }
+    None
+}
+
 /// La línea que abrió el turno actual: el último pedido. Una sola definición para cuándo empezó y quién lo abrió.
 fn pedido_que_abrio_el_turno(transcript: &str) -> Option<Value> {
     lineas_validas(transcript).rev().find(es_pedido)
@@ -367,6 +394,101 @@ mod tests {
     fn transcript_con_bom_o_crlf_igual_se_lee() {
         let t = format!("\u{feff}{}\r\n{}\r\n", user(json!("pedido"), "2026-11-30T14:03:12Z"), asistente("2026-11-30T14:04:00Z"));
         assert_eq!(inicio_del_turno(&t), Some(T0));
+    }
+
+    // --- título de la ventana ---
+
+    #[test]
+    fn el_titulo_de_la_ventana_es_el_ultimo_ai_title() {
+        let t = unir(&[
+            r#"{"type":"ai-title","aiTitle":"Viejo","sessionId":"s"}"#.into(),
+            user(json!("pedido"), "2026-11-30T14:03:12Z"),
+            r#"{"type":"ai-title","aiTitle":"Nuevo título","sessionId":"s"}"#.into(),
+            "{roto".into(),
+        ]);
+        assert_eq!(titulo_del_transcript(&t), Some("Nuevo título".into()));
+    }
+
+    // #13 (revisión) · El título en turnos largos. Modos de falla:
+    // - BOUNDARY: el `ai-title` quedó más atrás de la primera cola -> hay que leer más.
+    // - ABSENT: no hay título en todo el archivo -> None, sin leer para siempre.
+    // - COSTO: con el título en la primera cola se lee una sola vez.
+    // - DEPENDENCY DOWN: leer falla -> None.
+    /// Un lector falso sobre un texto: los últimos `max` bytes, cortados en un salto de línea, y si se leyó todo.
+    fn lector<'a>(texto: &'a str, lecturas: &'a std::cell::Cell<u32>) -> impl Fn(u64) -> Option<(String, bool)> + 'a {
+        move |max| {
+            lecturas.set(lecturas.get() + 1);
+            // Una regresión que no termine tiene que dar rojo, no colgar la suite.
+            assert!(lecturas.get() <= 100, "la lectura hacia atrás no termina");
+            let todo = max as usize >= texto.len();
+            let cola = if todo { texto } else { &texto[texto.len() - max as usize..] };
+            let cola = if todo { cola } else { cola.split_once('\n').map_or("", |(_, resto)| resto) };
+            Some((cola.to_string(), todo))
+        }
+    }
+    fn relleno(lineas: usize) -> Vec<String> {
+        (0..lineas).map(|i| format!(r#"{{"type":"assistant","n":{i},"texto":"{}"}}"#, "x".repeat(100))).collect()
+    }
+
+    #[test]
+    fn un_titulo_lejos_de_la_cola_se_encuentra_leyendo_mas() {
+        let mut lineas = vec![r#"{"type":"ai-title","aiTitle":"Lejano"}"#.to_string()];
+        lineas.extend(relleno(200));
+        let t = unir(&lineas);
+        let lecturas = std::cell::Cell::new(0);
+        assert_eq!(titulo_leyendo_hacia_atras(&lector(&t, &lecturas), 1024, u64::MAX), Some("Lejano".into()));
+        assert!(lecturas.get() > 1);
+    }
+
+    #[test]
+    fn sin_titulo_en_todo_el_archivo_termina_sin_titulo() {
+        let t = unir(&relleno(200));
+        let lecturas = std::cell::Cell::new(0);
+        assert_eq!(titulo_leyendo_hacia_atras(&lector(&t, &lecturas), 1024, u64::MAX), None);
+        assert!(lecturas.get() < 10, "leyó {} veces", lecturas.get());
+    }
+
+    #[test]
+    fn con_el_titulo_cerca_se_lee_una_sola_vez() {
+        let mut lineas = relleno(200);
+        lineas.push(r#"{"type":"ai-title","aiTitle":"Cerca"}"#.to_string());
+        let t = unir(&lineas);
+        let lecturas = std::cell::Cell::new(0);
+        assert_eq!(titulo_leyendo_hacia_atras(&lector(&t, &lecturas), 1024, u64::MAX), Some("Cerca".into()));
+        assert_eq!(lecturas.get(), 1);
+    }
+
+    #[test]
+    fn la_lectura_hacia_atras_tiene_tope() {
+        // Sin `ai-title` en un transcript enorme, cada aviso leería el archivo entero: se corta en el tope.
+        let mut lineas = vec![r#"{"type":"ai-title","aiTitle":"Lejano"}"#.to_string()];
+        lineas.extend(relleno(400));
+        let t = unir(&lineas);
+        let leido = std::cell::Cell::new(0u64);
+        let lecturas = std::cell::Cell::new(0);
+        let leer = |max: u64| {
+            leido.set(leido.get().max(max));
+            lector(&t, &lecturas)(max)
+        };
+        assert_eq!(titulo_leyendo_hacia_atras(&leer, 1024, 4096), None);
+        assert!(leido.get() <= 4096, "leyó hasta {} bytes", leido.get());
+    }
+
+    #[test]
+    fn si_leer_falla_no_hay_titulo() {
+        assert_eq!(titulo_leyendo_hacia_atras(&|_| None, 1024, u64::MAX), None);
+    }
+
+    #[test]
+    fn sin_ai_title_o_con_titulo_vacio_es_desconocido() {
+        assert_eq!(titulo_del_transcript(""), None);
+        assert_eq!(titulo_del_transcript("{roto"), None);
+        let basura = unir(&[
+            r#"{"type":"ai-title"}"#.into(),
+            r#"{"type":"ai-title","aiTitle":"   "}"#.into(),
+            r#"{"type":"ai-title","aiTitle":5}"#.into(),
+        ]);
+        assert_eq!(titulo_del_transcript(&basura), None);
     }
 
     #[test]

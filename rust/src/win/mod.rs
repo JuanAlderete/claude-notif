@@ -105,3 +105,29 @@ pub fn registrar_error(donde: &str, e: impl std::fmt::Display) {
 pub fn ancho(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
+
+/// Las últimas `max` bytes de un archivo como texto (se descarta la primera línea si quedó partida al empezar en medio).
+pub fn leer_cola(ruta: &str, max: u64) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut archivo = std::fs::File::open(ruta).ok()?;
+    let largo = archivo.metadata().ok()?.len();
+    let desde = largo.saturating_sub(max);
+    let mut empieza_en_linea = true;
+    if desde > 0 {
+        // Si el byte anterior a la cola es un salto, la primera línea entra completa.
+        archivo.seek(SeekFrom::Start(desde - 1)).ok()?;
+        let mut anterior = [0u8; 1];
+        archivo.read_exact(&mut anterior).ok()?;
+        empieza_en_linea = anterior[0] == b'\n';
+        archivo.seek(SeekFrom::Start(desde)).ok()?;
+    }
+    let mut bytes = Vec::with_capacity(max.min(largo) as usize);
+    archivo.take(max).read_to_end(&mut bytes).ok()?;
+    let mut texto = String::from_utf8_lossy(&bytes).into_owned();
+    if !empieza_en_linea {
+        if let Some(corte) = texto.find('\n') {
+            texto.drain(..=corte);
+        }
+    }
+    Some(texto)
+}

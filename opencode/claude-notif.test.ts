@@ -250,6 +250,16 @@ test("payload de permiso y de pregunta", () => {
   assert.deepEqual(preg, { agente: "opencode", evento: "pregunta", sesion: S1, cwd: "d", pid: 4321, pregunta: "¿A o B?" })
 })
 
+test("todo payload lleva el título de la sesión para enfocar su ventana", () => {
+  const info = { directorio: "d", titulo: "Mi sesión" }
+  const casos = [
+    { tipo: "turno" as const, sesion: S1, texto: "ok", fallo: undefined },
+    { tipo: "permiso" as const, sesion: S1, id: "per_1", herramienta: "bash", accion: "git push" },
+    { tipo: "pregunta" as const, sesion: S1, texto: "¿A o B?" },
+  ]
+  for (const caso of casos) assert.equal(armarPayload(caso, info, base).titulo, "Mi sesión", caso.tipo)
+})
+
 test("pid inválido se omite", () => {
   for (const pid of [0, -1, NaN, undefined]) {
     const p = armarPayload({ tipo: "pregunta", sesion: S1, texto: "x" }, { directorio: "d" }, { pid: pid as number, directorioPlugin: "" })

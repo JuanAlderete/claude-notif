@@ -91,7 +91,9 @@ fn consola_del_padre() -> Option<(i64, String)> {
 }
 
 /// `desde_pid`: el proceso del agente cuando avisa por su cuenta (opencode); None: se parte del padre del hook.
-pub fn localizar(entrypoint: Option<&str>, desde_pid: Option<u32>) -> Origen {
+/// `titulo_esperado`: el título que el agente le puso a la ventana; se consulta solo si la consola y los padres no
+/// alcanzan (en Git Bash, Cygwin no deja la cadena de padres llegar a mintty).
+pub fn localizar(entrypoint: Option<&str>, desde_pid: Option<u32>, titulo_esperado: &dyn Fn() -> Option<String>) -> Origen {
     if entrypoint == Some("claude-vscode") {
         return Origen::Vscode;
     }
@@ -104,13 +106,23 @@ pub fn localizar(entrypoint: Option<&str>, desde_pid: Option<u32>) -> Origen {
         .filter(|(_, (_, exe))| exe.eq_ignore_ascii_case("WindowsTerminal.exe"))
         .filter_map(|(p, _)| ventanas.get(p).and_then(|v| v.first().copied()))
         .collect();
-    origen::elegir(entrypoint, consola, &ancestros, &terminales)
+    // Git Bash: la ventana es de mintty y ningún ancestro llega a ella; se busca por el título del agente. `elegir` lo
+    // consulta antes que «la única Windows Terminal» y sólo si la consola y los padres no alcanzaron.
+    let en_git_bash = origen::corre_en_git_bash(std::env::var("TERM_PROGRAM").ok().as_deref());
+    let git_bash = || {
+        let mintty = ventanas_con("mintty.exe", &procs, &ventanas);
+        origen::elegir_mintty(&mintty, titulo_esperado, en_git_bash)
+    };
+    origen::elegir(entrypoint, consola, &ancestros, &terminales, &git_bash)
 }
 
 /// Ventanas principales de todos los procesos con ese ejecutable, con su título.
 pub fn ventanas_de(exe: &str) -> Vec<(i64, String)> {
-    let procs = procesos();
-    let ventanas = ventanas_por_proceso();
+    ventanas_con(exe, &procesos(), &ventanas_por_proceso())
+}
+
+/// Lo mismo, sobre un escaneo ya hecho: `localizar` no paga un segundo recorrido de procesos y ventanas.
+fn ventanas_con(exe: &str, procs: &HashMap<u32, (u32, String)>, ventanas: &HashMap<u32, Vec<i64>>) -> Vec<(i64, String)> {
     procs
         .iter()
         .filter(|(_, (_, e))| e.eq_ignore_ascii_case(exe))

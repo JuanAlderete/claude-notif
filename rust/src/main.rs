@@ -112,16 +112,34 @@ fn nuevo_id_pedido() -> u64 {
     nanos ^ (u64::from(std::process::id()) << 40)
 }
 
+/// El título que Claude Code le puso a la ventana: el último `ai-title` del transcript.
+/// Se empieza por la cola (256 KiB): `ai-title` se reescribe en cada turno y casi siempre está ahí. Un turno con
+/// resultados grandes lo empuja más atrás, y entonces se sigue leyendo hacia atrás (revisión de #13).
+fn titulo_de_la_ventana_claude(crudo: &str) -> Option<String> {
+    const COLA_TRANSCRIPT: u64 = 256 * 1024;
+    // Hasta acá se busca hacia atrás: más es un transcript enorme sin título, y el hook no puede tardar por eso.
+    const TOPE_TRANSCRIPT: u64 = 16 * 1024 * 1024;
+    let entrada: serde_json::Value = serde_json::from_str(crudo).ok()?;
+    let ruta = entrada.get("transcript_path")?.as_str()?;
+    let largo = std::fs::metadata(ruta).ok()?.len();
+    turno::titulo_leyendo_hacia_atras(&|max| Some((win::leer_cola(ruta, max)?, max >= largo)), COLA_TRANSCRIPT, TOPE_TRANSCRIPT)
+}
+
 fn correr_hook() {
     ahora_monotono_ms(); // fija el origen del reloj: el tope de espera cuenta desde acá
     let mut crudo = String::new();
     let _ = std::io::stdin().read_to_string(&mut crudo);
     let leer = |ruta: &str| std::fs::read_to_string(ruta).ok();
     // Solo un payload de opencode paga el parseo extra; el de Claude Code se descarta con un `contains` de la clave `agente`.
-    let foco_opencode = opencode::foco_de(&crudo);
+    let foco = opencode::foco_de(&crudo);
     // opencode no tiene modo VS Code: el entorno de un Claude Code que lo haya lanzado no cuenta.
-    let entrypoint = if foco_opencode.is_some() { None } else { std::env::var("CLAUDE_CODE_ENTRYPOINT").ok() };
-    let origen = win::ventana::localizar(entrypoint.as_deref(), foco_opencode.flatten());
+    let entrypoint = if foco.is_some() { None } else { std::env::var("CLAUDE_CODE_ENTRYPOINT").ok() };
+    // El título de la ventana solo se calcula si la consola y los padres no alcanzaron (ver `localizar`).
+    let titulo = || match &foco {
+        Some(f) => f.titulo.as_deref().map(opencode::titulo_en_ventana),
+        None => titulo_de_la_ventana_claude(&crudo),
+    };
+    let origen = win::ventana::localizar(entrypoint.as_deref(), foco.as_ref().and_then(|f| f.pid), &titulo);
     let prefs = preferencias::cargar(&|| std::fs::read_to_string(win::ruta_preferencias()?).ok());
     let ahora_ms = ahora_epoch_ms();
     let ctx = aviso::Contexto {
