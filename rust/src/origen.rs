@@ -111,15 +111,12 @@ fn ventana_por_titulo(ventanas: &[(i64, String)], esperado: &str) -> Option<(i64
 /// ninguna y hay una sola, esa, pero sólo si el agente corre en Git Bash (`en_git_bash`): si no, sería la ventana de
 /// otro. Con varias sin coincidencia no se adivina (el dueño eligió no llevar a la ventana equivocada).
 pub fn elegir_mintty(ventanas: &[(i64, String)], titulo_esperado: Option<&str>, en_git_bash: bool) -> Option<(i64, String)> {
-    if let Some(t) = titulo_esperado.filter(|t| !t.is_empty()) {
-        if ventanas.iter().any(|(_, titulo)| coincide(titulo, t)) {
-            return ventana_por_titulo(ventanas, t);
-        }
-    }
-    match ventanas {
+    // Si coinciden varias, `ventana_por_titulo` da None y hay al menos dos ventanas: el salto a «la única» no aplica.
+    let por_titulo = titulo_esperado.filter(|t| !t.is_empty()).and_then(|t| ventana_por_titulo(ventanas, t));
+    por_titulo.or_else(|| match ventanas {
         [unica] if en_git_bash => Some(unica.clone()),
         _ => None,
-    }
+    })
 }
 
 /// ¿El agente corre en Git Bash? Lo dice el entorno que hereda el hook: Git Bash pone `MSYSTEM` (MINGW64, ...) y
