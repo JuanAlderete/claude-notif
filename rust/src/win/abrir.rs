@@ -30,7 +30,23 @@ pub fn abrir(d: &Destino) {
             super::ventana::enfocar(hwnd);
         }
         Origen::Vscode => abrir_vscode(d),
+        Origen::Delta { ref hilo } => abrir_delta(hilo),
         Origen::Ninguno => {}
+    }
+}
+
+/// Delta registra el protocolo `delta://`: el enlace de un hilo trae la app al frente en ese chat.
+/// El id se valida acá también (no solo en `uri::leer`): nunca llega a ShellExecute algo que no sea `[A-Za-z0-9_-]`.
+fn abrir_delta(hilo: &str) {
+    if !crate::origen::hilo_valido(hilo) {
+        return;
+    }
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
+    let uri = super::ancho(&format!("delta://thread/{hilo}"));
+    unsafe {
+        ShellExecuteW(None, w!("open"), PCWSTR(uri.as_ptr()), None, None, SW_SHOWNORMAL);
     }
 }
 
@@ -88,7 +104,7 @@ fn abrir_chat(d: &Destino, espera_ms: u64) {
 pub fn destino_vivo(d: &Destino) -> bool {
     match d.origen {
         Origen::Ventana { hwnd, .. } => super::ventana::existe(hwnd),
-        Origen::Vscode => true,
+        Origen::Vscode | Origen::Delta { .. } => true,
         Origen::Ninguno => false,
     }
 }

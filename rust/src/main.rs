@@ -139,7 +139,9 @@ fn correr_hook() {
         Some(f) => f.titulo.as_deref().map(opencode::titulo_en_ventana),
         None => titulo_de_la_ventana_claude(&crudo),
     };
-    let origen = win::ventana::localizar(entrypoint.as_deref(), foco.as_ref().and_then(|f| f.pid), &titulo);
+    let hilo_de_delta = std::env::var("DELTA_CURRENT_THREAD_ID").ok();
+    let origen = origen::de_delta(entrypoint.as_deref(), hilo_de_delta.as_deref())
+        .unwrap_or_else(|| win::ventana::localizar(entrypoint.as_deref(), foco.as_ref().and_then(|f| f.pid), &titulo));
     let prefs = preferencias::cargar(&|| std::fs::read_to_string(win::ruta_preferencias()?).ok());
     let ahora_ms = ahora_epoch_ms();
     let ctx = aviso::Contexto {

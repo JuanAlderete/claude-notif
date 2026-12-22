@@ -12,6 +12,8 @@ pub enum Origen {
     /// Una terminal (Windows Terminal, conhost, ...): el clic trae esa ventana. `titulo` es el de la pestaña
     /// del chat si se pudo leer (vacío si no).
     Ventana { hwnd: i64, titulo: String },
+    /// Un hilo de la app Delta: el clic abre `delta://thread/<hilo>`, que trae Delta al frente en ese chat.
+    Delta { hilo: String },
     /// No se encontró: el clic solo cierra la tarjeta (nunca abre VS Code por las dudas).
     Ninguno,
 }
@@ -45,6 +47,18 @@ pub fn cadena_de_padres(propio: u32, dado: Option<u32>, procs: &HashMap<u32, (u3
         pid = *padre;
     }
     ancestros
+}
+
+/// El id de un hilo de Delta va en una URI y en una línea de comandos: solo letras, números, `-` y `_`.
+pub fn hilo_valido(hilo: &str) -> bool {
+    (1..=128).contains(&hilo.len()) && hilo.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// El chat corre dentro de Delta (`CLAUDE_CODE_ENTRYPOINT=delta`) y el entorno trae el id de su hilo
+/// (`DELTA_CURRENT_THREAD_ID`): el clic puede ir a ese hilo, no solo a la ventana de la app.
+pub fn de_delta(entrypoint: Option<&str>, hilo: Option<&str>) -> Option<Origen> {
+    let hilo = hilo.filter(|h| hilo_valido(h))?;
+    (entrypoint == Some("delta")).then(|| Origen::Delta { hilo: hilo.to_string() })
 }
 
 pub fn elegir(
@@ -364,5 +378,28 @@ mod tests {
         assert_eq!(elegir_mintty(&dos, &|| Some("Nada".into()), true), None);
         assert_eq!(elegir_mintty(&dos, &|| None, true), None);
         assert_eq!(elegir_mintty(&[], &|| Some("x".into()), true), None);
+    }
+
+    #[test]
+    fn un_chat_de_delta_lleva_su_hilo() {
+        let hilo = "ksQQqb9RmD7TQBqyl5jBz38EuZLOAAxCi5IBxBAwi-_mRCBEOaGwQm5NiIyz";
+        assert_eq!(de_delta(Some("delta"), Some(hilo)), Some(Origen::Delta { hilo: hilo.into() }));
+    }
+
+    #[test]
+    fn sin_entrypoint_delta_o_sin_hilo_valido_no_es_delta() {
+        assert_eq!(de_delta(Some("cli"), Some("abc")), None);
+        assert_eq!(de_delta(Some("claude-vscode"), Some("abc")), None);
+        assert_eq!(de_delta(None, Some("abc")), None);
+        assert_eq!(de_delta(Some("delta"), None), None);
+        for malo in ["", "a/b", "a b", "a&b=1", "a%20b", "a\"b", "a\nb", "..", &"x".repeat(129)] {
+            assert_eq!(de_delta(Some("delta"), Some(malo)), None, "{malo:?}");
+        }
+    }
+
+    #[test]
+    fn un_hilo_de_delta_no_es_una_ventana_ni_un_hilo_vacio() {
+        assert_ne!(Origen::Delta { hilo: "a".into() }, Origen::Ninguno);
+        assert_ne!(Origen::Delta { hilo: "a".into() }, Origen::Delta { hilo: "b".into() });
     }
 }

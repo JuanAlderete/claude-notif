@@ -756,6 +756,15 @@ mod tests {
     }
 
     #[test]
+    fn un_chat_de_delta_entra_en_la_cola_y_el_atajo_lo_alcanza() {
+        let delta = Origen::Delta { hilo: "h-1".into() };
+        for push in [true, false] {
+            assert!(entra_en_cola(Clase::Termino, &delta, push));
+            assert!(entra_en_cola(Clase::Espera, &delta, push));
+        }
+    }
+
+    #[test]
     fn sin_push_una_espera_sin_origen_no_entra_y_saca_a_la_vieja() {
         let mut c = Cola::nueva(30 * MIN).con_push(false);
         c.agregar(sin_origen("z", Clase::Espera, 3));

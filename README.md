@@ -22,6 +22,10 @@ está esperando, y con un clic te lleva a él, sea un chat de la extensión de V
   opencode lo hacen), así que aun con varias ventanas abiertas te lleva a la correcta. Si el título no alcanza, el chat
   corre en Git Bash y hay una sola ventana de Git Bash, va a esa; si dos ventanas tienen el mismo título, no adivina y
   el clic sólo cierra la tarjeta. La ✕ cierra la tarjeta, pero el chat sigue en la cola hasta que lo visites o venza.
+- **Chats de Delta**: si el chat corre dentro de la app Delta (el hook ve `CLAUDE_CODE_ENTRYPOINT=delta`
+  y `DELTA_CURRENT_THREAD_ID`), el clic abre `delta://thread/<id>`: Delta pasa al frente en ese hilo, no solo se abre la app.
+  Delta no informa qué hilo tenés a la vista, así que estos chats nunca se silencian por "ya lo estás mirando". El
+  atajo global también te lleva al hilo.
 - **Atajo global** (`Ctrl+Alt+C` por defecto): lleva al próximo chat que te espera, aunque la tarjeta ya se haya ido.
   El orden es primero los chats que esperan una respuesta (permiso o pregunta), el más viejo antes, y después los
   "Terminó" que todavía no viste. Cada pulsación enfoca uno y lo saca de la cola; también sale cuando vas a ese chat
