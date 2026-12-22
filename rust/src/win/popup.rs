@@ -696,7 +696,8 @@ fn chat_al_frente_de(origen: &Origen, proyecto: &str, worktree: &str) -> bool {
     match origen {
         Origen::Vscode => vscode_del_proyecto_al_frente(proyecto) || (!worktree.is_empty() && vscode_del_proyecto_al_frente(worktree)),
         Origen::Ventana { hwnd, titulo } => super::ventana::esta_al_frente(*hwnd, titulo),
-        Origen::Ninguno => false,
+        // Delta no dice qué hilo tiene a la vista: ante la duda se avisa (un aviso de más, nunca uno perdido).
+        Origen::Delta { .. } | Origen::Ninguno => false,
     }
 }
 

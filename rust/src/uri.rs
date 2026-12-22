@@ -50,6 +50,7 @@ pub fn armar(cwd: &str, sesion: &str, chat: bool, origen: &Origen) -> String {
     match origen {
         Origen::Vscode => u.push_str("&vscode=1"),
         Origen::Ventana { hwnd, .. } => u.push_str(&format!("&ventana={hwnd}")),
+        Origen::Delta { hilo } => u.push_str(&format!("&delta={}", codificar(hilo))),
         Origen::Ninguno => {}
     }
     u
@@ -79,6 +80,7 @@ pub fn leer(uri: &str) -> Option<Destino> {
                     origen = Origen::Ventana { hwnd, titulo: String::new() };
                 }
             }
+            "delta" if crate::origen::hilo_valido(&v) => origen = Origen::Delta { hilo: v },
             _ => {}
         }
     }
@@ -177,5 +179,18 @@ mod tests {
     #[test]
     fn tolera_la_barra_final_que_agrega_el_navegador() {
         assert_eq!(leer("claude-notif://abrir/?cwd=C%3A%2Fr").unwrap().cwd, "C:/r");
+    }
+    #[test]
+    fn un_chat_de_delta_lleva_su_hilo_y_nunca_abre_el_chat_de_vscode() {
+        let o = Origen::Delta { hilo: "abc-DEF_123".into() };
+        let d = leer(&armar("C:/r", "abc", true, &o)).unwrap();
+        assert_eq!((d.origen, d.chat), (Origen::Delta { hilo: "abc-DEF_123".into() }, false));
+    }
+
+    #[test]
+    fn un_hilo_de_delta_invalido_no_cuenta() {
+        for h in ["", "a%2Fb", "a%20b", "a%26b", "..%2F..", "a%22b", "a%0Ab", &"x".repeat(129)] {
+            assert_eq!(leer(&format!("claude-notif://abrir?cwd=C%3A%2Fr&delta={h}")).unwrap().origen, Origen::Ninguno, "{h}");
+        }
     }
 }
