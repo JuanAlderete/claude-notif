@@ -44,7 +44,12 @@ fn abrir_delta(hilo: &str) {
     unsafe {
         let _ = AllowSetForegroundWindow(ASFW_ANY);
     }
-    let uri = super::ancho(&format!("delta://thread/{hilo}"));
+    abrir_enlace(&format!("delta://thread/{hilo}"));
+}
+
+/// Le pasa un enlace de protocolo (`vscode://`, `delta://`) a Windows, que lo entrega a la app registrada.
+fn abrir_enlace(enlace: &str) {
+    let uri = super::ancho(enlace);
     unsafe {
         ShellExecuteW(None, w!("open"), PCWSTR(uri.as_ptr()), None, None, SW_SHOWNORMAL);
     }
@@ -92,10 +97,7 @@ fn abrir_vscode(d: &Destino) {
 fn abrir_chat(d: &Destino, espera_ms: u64) {
     if d.chat && crate::aviso::sesion_valida(&d.sesion) {
         std::thread::sleep(std::time::Duration::from_millis(espera_ms));
-        let uri = super::ancho(&format!("vscode://anthropic.claude-code/open?session={}", d.sesion));
-        unsafe {
-            ShellExecuteW(None, w!("open"), PCWSTR(uri.as_ptr()), None, None, SW_SHOWNORMAL);
-        }
+        abrir_enlace(&format!("vscode://anthropic.claude-code/open?session={}", d.sesion));
     }
 }
 
