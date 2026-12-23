@@ -347,3 +347,7 @@ mod tests {
         assert_eq!(mostrar(&[], 7), "Sin registros de los últimos 7 días.\n");
     }
 }
+
+#[cfg(test)]
+#[path = "resumen_espera_tests.rs"]
+mod espera_tests;
