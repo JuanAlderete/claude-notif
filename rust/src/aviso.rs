@@ -889,6 +889,17 @@ rm -rf ~" })));
     }
 
     #[test]
+    fn el_termino_tras_esperar_agentes_cuenta_desde_el_pedido_de_la_persona() {
+        let humano = json!({ "type": "user", "timestamp": "2026-11-30T14:03:12Z", "origin": { "kind": "human" }, "message": { "content": "hacé esto" } });
+        let edita = |ruta: &str| json!({ "type": "assistant", "message": { "content": [{ "type": "tool_use", "name": "Edit", "input": { "file_path": ruta } }] } });
+        let aviso = json!({ "type": "user", "timestamp": "2026-11-30T14:07:00Z", "origin": { "kind": "task-notification" }, "message": { "content": "terminó el agente" } });
+        let t = [humano, edita("/r/a.rs"), aviso, edita("/r/b.rs")].map(|l| l.to_string()).join("\n");
+        let c = construir_stop(Some(t), "Listo.", 252, 30).unwrap();
+        assert_eq!((c.suprimido, c.inicio_ms), (false, Some(T0)));
+        assert_eq!(c.aviso.texto_estado(), "Terminó en 4m 12s · 2 archivos");
+    }
+
+    #[test]
     fn construir_sin_transcript_no_suprime_y_no_sabe_el_inicio() {
         for t in [None, Some(String::new()), Some("{roto".to_string())] {
             let c = construir_stop(t, "Listo.", 5, 30).unwrap();

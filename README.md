@@ -7,6 +7,8 @@ está esperando, y con un clic te lleva a él, sea un chat de la extensión de V
   Si el turno cierra con un subagente, workflow o teammate todavía trabajando (el `background_tasks` del hook `Stop`),
   no avisa ni queda en el registro: el agente va a seguir solo. Si termina en una pregunta, avisa igual. Los comandos de
   shell y los monitores en segundo plano no silencian nada.
+  La duración y los archivos cuentan desde tu último pedido, aunque en el medio un agente o un aviso de tarea haya
+  despertado a Claude.
 - **Te toca** (pide permiso o te hizo una pregunta): tarjeta teñida con el color de énfasis de Windows, que queda
   hasta que la cierres o vayas al chat, con un sonido suave.
 - **Permitir o rechazar desde la tarjeta**: cuando Claude pide permiso para una herramienta, la tarjeta muestra qué
@@ -68,7 +70,7 @@ Cada evento del hook que avisa (o que avisaría: también los turnos cortos que 
 
 - `ts`: cuándo pasó (milisegundos desde 1970, UTC). `evento`: `termino`, `permiso` o `pregunta`. `duracion_s` y
   `resultado` (`ok`, `fallo`, `pregunta`) aparecen solo cuando se pudieron leer del transcript. `inicio` es cuándo
-  arrancó el turno que terminó (tu último pedido); de ahí sale cuánto tardaste en volver. `suprimido: true` marca un turno
+  arrancó lo que terminó (tu último pedido); de ahí sale cuánto tardaste en volver. `suprimido: true` marca un turno
   corto que no avisó.
 - **Privacidad**: la línea nunca lleva el resumen del chat, comandos, rutas de archivos ni las entradas de las
   herramientas; solo el nombre del proyecto, el id de la sesión, el tipo de evento y los tiempos. Nada sale de tu PC.
