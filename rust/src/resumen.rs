@@ -1,8 +1,9 @@
 //! `claude-notif resumen [--dias N]`: cuánto esperó Claude por la persona, por proyecto.
 //!
 //! Tiempo de respuesta: de un "Terminó" o una pregunta al próximo pedido real de la persona en esa sesión. No se guarda en el
-//! registro: se calcula acá con dos líneas consecutivas de la sesión, porque el Stop siguiente trae el inicio de su turno
-//! (el pedido que contestó la espera). Así el hook no relee el registro y el cálculo se puede rehacer con cualquier ventana.
+//! registro: se calcula acá con las líneas de la sesión, porque el primer Stop posterior a tu pedido trae su inicio.
+//! Las tarjetas que se suman antes de que vuelvas son la misma espera, que arranca en la primera.
+//! Así el hook no relee el registro y el cálculo se puede rehacer con cualquier ventana.
 
 use crate::aviso::Estado;
 use crate::registro::{DIA_MS, Evento};
@@ -44,17 +45,23 @@ pub fn respuestas(eventos: &[Evento]) -> Vec<(usize, u64)> {
     let mut salida = Vec::new();
     for indices in por_sesion.values_mut() {
         indices.sort_by_key(|&i| eventos[i].ts);
-        for (pos, &i) in indices.iter().enumerate() {
-            if eventos[i].evento == Estado::Permiso {
-                continue;
+        // La tarjeta más vieja sin contestar: las que lleguen antes de que la persona vuelva no abren otra espera.
+        // Un permiso no cuenta: no trae el inicio del turno.
+        let mut abierta: Option<usize> = None;
+        for &i in indices.iter().filter(|&&i| eventos[i].evento != Estado::Permiso) {
+            if let (Some(a), Some(inicio)) = (abierta, eventos[i].inicio) {
+                if inicio > eventos[a].ts {
+                    let segundos = u64::try_from(inicio - eventos[a].ts).unwrap_or(0) / 1000;
+                    if segundos <= MAX_RESPUESTA_S {
+                        salida.push((a, segundos));
+                    }
+                } else if eventos[a].inicio.is_some() && !eventos[a].suprimido {
+                    // Sigue contando desde el pedido de antes de la tarjeta: la persona todavía no volvió. Una pregunta
+                    // emergente (sin inicio) o un turno silenciado (sin tarjeta) no dejan la espera abierta.
+                    continue;
+                }
             }
-            // El próximo evento que no sea un permiso (un permiso no trae el inicio del turno) dice cuándo volvió la persona.
-            let siguiente = indices[pos + 1..].iter().map(|&q| &eventos[q]).find(|e| e.evento != Estado::Permiso);
-            let Some(inicio) = siguiente.and_then(|e| e.inicio).filter(|&inicio| inicio > eventos[i].ts) else { continue };
-            let segundos = u64::try_from(inicio - eventos[i].ts).unwrap_or(0) / 1000;
-            if segundos <= MAX_RESPUESTA_S {
-                salida.push((i, segundos));
-            }
+            abierta = Some(i);
         }
     }
     salida
@@ -347,3 +354,7 @@ mod tests {
         assert_eq!(mostrar(&[], 7), "Sin registros de los últimos 7 días.\n");
     }
 }
+
+#[cfg(test)]
+#[path = "resumen_espera_tests.rs"]
+mod espera_tests;

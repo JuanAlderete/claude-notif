@@ -170,6 +170,8 @@ pub fn construir(entrada: &Value, ctx: &Contexto) -> Option<Construido> {
             if termina_en_pregunta(&t) {
                 resultado = resumen.map(|_| Resultado::Pregunta);
                 (Estado::Pregunta, t)
+            } else if espera_a_un_agente(entrada) {
+                return None;
             } else {
                 // Duración desconocida (transcript ausente o raro): se avisa igual, sin mostrarla.
                 duracion = inicio_ms.and_then(|i| turno::duracion_desde(i, ctx.ahora_ms));
@@ -224,6 +226,14 @@ pub fn construir(entrada: &Value, ctx: &Contexto) -> Option<Construido> {
         agente: Agente::ClaudeCode,
     };
     Some(Construido { aviso, suprimido, inicio_ms })
+}
+
+/// El turno cerró con un agente todavía trabajando, que lo va a despertar: no es el final. Un shell o un monitor no
+/// cuentan: un servidor de desarrollo no termina nunca y callaría todos los "Terminó".
+fn espera_a_un_agente(entrada: &Value) -> bool {
+    entrada.get("background_tasks").and_then(Value::as_array).is_some_and(|tareas| {
+        tareas.iter().any(|t| matches!(t.get("type").and_then(Value::as_str), Some("subagent" | "workflow" | "teammate")))
+    })
 }
 
 pub(crate) fn termina_en_pregunta(texto: &str) -> bool {
@@ -602,6 +612,56 @@ rm -rf ~" })));
         assert_eq!(stop("**¿Sigo con el export?**").estado, Estado::Pregunta);
     }
 
+    fn stop_con_pendientes(mensaje: &str, pendientes: Value) -> Option<Construido> {
+        let e = base(json!({ "hook_event_name": "Stop", "last_assistant_message": mensaje, "background_tasks": pendientes }));
+        construir(&e, &ctx(&sin_archivo))
+    }
+
+    // Modos de falla de los pendientes: calla de más (shell de servidor, lista rota, pregunta, permiso) o de menos (juez
+    // todavía corriendo, solo o mezclado con un shell).
+    #[test]
+    fn un_stop_con_un_agente_pendiente_no_avisa() {
+        for tipo in ["subagent", "workflow", "teammate"] {
+            let c = stop_con_pendientes("Espero a los jueces.", json!([{ "id": "1", "type": tipo, "status": "running" }]));
+            assert!(c.is_none(), "{tipo}");
+        }
+    }
+
+    #[test]
+    fn un_stop_con_pendientes_que_no_son_agentes_avisa() {
+        for pendientes in [
+            json!([{ "id": "1", "type": "shell", "command": "npm run dev" }]),
+            json!([{ "id": "1", "type": "monitor" }]),
+            json!([]),
+            Value::Null,
+            json!("subagent"),
+            json!({ "type": "subagent" }),
+            json!([{ "id": "1" }, { "type": 7 }, "subagent", null]),
+        ] {
+            let c = stop_con_pendientes("Listo.", pendientes.clone());
+            assert_eq!(c.map(|c| c.aviso.estado), Some(Estado::Termino), "{pendientes}");
+        }
+        // Un agente entre varios shells alcanza para callar, esté donde esté.
+        assert!(stop_con_pendientes("Listo.", json!([{ "type": "shell" }, { "type": "subagent" }])).is_none());
+    }
+
+    #[test]
+    fn una_pregunta_o_un_permiso_con_agentes_pendientes_avisan_igual() {
+        let pendientes = json!([{ "id": "1", "type": "subagent" }]);
+        for mensaje in ["¿Los lanzo con sonnet?", "**¿Sigo?**"] {
+            let c = stop_con_pendientes(mensaje, pendientes.clone());
+            assert_eq!(c.map(|c| c.aviso.estado), Some(Estado::Pregunta), "{mensaje}");
+        }
+        for (extra, estado) in [
+            (json!({ "hook_event_name": "PermissionRequest", "tool_name": "Bash", "tool_input": { "command": "ls" } }), Estado::Permiso),
+            (json!({ "hook_event_name": "Notification", "notification_type": "elicitation_dialog", "message": "x" }), Estado::Pregunta),
+        ] {
+            let mut e = base(extra);
+            e["background_tasks"] = pendientes.clone();
+            assert_eq!(construir_aviso(&e, &ctx(&sin_archivo)).map(|a| a.estado), Some(estado));
+        }
+    }
+
     #[test]
     fn notificaciones_sin_aviso_se_ignoran() {
         for tipo in [json!("idle_prompt"), json!("auth_success"), Value::Null] {
@@ -826,6 +886,17 @@ rm -rf ~" })));
         // El mismo turno corto escrito por la persona sí se silencia.
         let humano = json!({ "type": "user", "timestamp": "2026-11-30T14:03:12Z", "origin": { "kind": "human" }, "message": { "content": "hacé esto" } });
         assert!(construir_stop(Some(humano.to_string()), "Listo.", 5, 30).unwrap().suprimido);
+    }
+
+    #[test]
+    fn el_termino_tras_esperar_agentes_cuenta_desde_el_pedido_de_la_persona() {
+        let humano = json!({ "type": "user", "timestamp": "2026-11-30T14:03:12Z", "origin": { "kind": "human" }, "message": { "content": "hacé esto" } });
+        let edita = |ruta: &str| json!({ "type": "assistant", "message": { "content": [{ "type": "tool_use", "name": "Edit", "input": { "file_path": ruta } }] } });
+        let aviso = json!({ "type": "user", "timestamp": "2026-11-30T14:07:00Z", "origin": { "kind": "task-notification" }, "message": { "content": "terminó el agente" } });
+        let t = [humano, edita("/r/a.rs"), aviso, edita("/r/b.rs")].map(|l| l.to_string()).join("\n");
+        let c = construir_stop(Some(t), "Listo.", 252, 30).unwrap();
+        assert_eq!((c.suprimido, c.inicio_ms), (false, Some(T0)));
+        assert_eq!(c.aviso.texto_estado(), "Terminó en 4m 12s · 2 archivos");
     }
 
     #[test]

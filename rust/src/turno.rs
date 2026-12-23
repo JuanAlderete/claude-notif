@@ -1,4 +1,4 @@
-//! Duración de un turno: desde el último pedido real de la persona hasta ahora, leída del transcript.
+//! Duración de un turno: desde el último pedido de la persona hasta ahora, leída del transcript.
 
 use serde_json::Value;
 use std::collections::HashSet;
@@ -59,6 +59,10 @@ fn es_pedido(linea: &Value) -> bool {
     if linea.get("type").and_then(Value::as_str) != Some("user") || linea.get("isSidechain").and_then(Value::as_bool) == Some(true) {
         return false;
     }
+    // El resumen que deja una compactación lo escribe Claude Code, sin origen.
+    if linea.get("isCompactSummary").and_then(Value::as_bool) == Some(true) {
+        return false;
+    }
     // Texto que Claude Code inyecta a mitad del turno (p. ej. una skill): isMeta y sin origen.
     // Un aviso con origen (un agente que termina) sí despierta a Claude y arranca el turno.
     if linea.get("isMeta").and_then(Value::as_bool) == Some(true) && linea.get("origin").is_none() {
@@ -76,9 +80,21 @@ fn lineas_validas(transcript: &str) -> impl DoubleEndedIterator<Item = Value> + 
     transcript.trim_start_matches('\u{feff}').lines().filter_map(|l| serde_json::from_str::<Value>(l).ok())
 }
 
-/// Instante (ms) del último pedido real de la persona en el transcript JSONL.
+/// Sin `origin` (transcript viejo, SDK, comando) se toma como de la persona; con él, sólo "human" lo es.
+fn es_de_la_persona(linea: &Value) -> bool {
+    linea.get("origin").is_none_or(|o| o.get("kind").and_then(Value::as_str) == Some("human"))
+}
+
+/// Desde dónde se cuenta: el último pedido de la persona, para que un agente que despierta a Claude no reinicie la
+/// cuenta. Sin ninguno, el último pedido que haya.
+fn posicion_del_inicio(lineas: &[Value]) -> Option<usize> {
+    lineas.iter().rposition(|l| es_pedido(l) && es_de_la_persona(l)).or_else(|| lineas.iter().rposition(es_pedido))
+}
+
+/// Instante (ms) desde el que se cuenta el turno, según el transcript JSONL.
 pub fn inicio_del_turno(transcript: &str) -> Option<i64> {
-    pedido_que_abrio_el_turno(transcript).and_then(|l| parsear_iso_utc(l.get("timestamp")?.as_str()?))
+    let lineas: Vec<Value> = lineas_validas(transcript).collect();
+    parsear_iso_utc(lineas[posicion_del_inicio(&lineas)?].get("timestamp")?.as_str()?)
 }
 
 /// El título que Claude Code le puso a la ventana (último `ai-title` del transcript), si lo escribió. mintty lo muestra
@@ -108,22 +124,11 @@ pub fn titulo_leyendo_hacia_atras(leer: &dyn Fn(u64) -> Option<(String, bool)>, 
     None
 }
 
-/// La línea que abrió el turno actual: el último pedido. Una sola definición para cuándo empezó y quién lo abrió.
-fn pedido_que_abrio_el_turno(transcript: &str) -> Option<Value> {
-    lineas_validas(transcript).rev().find(es_pedido)
-}
-
 /// ¿El turno lo abrió la persona? Sólo entonces un turno corto se puede silenciar: lo está mirando. Un aviso de una
 /// tarea o de un agente (`origin.kind` distinto de "human") abre el turno sin que la persona esté ahí. Sin `origin`
 /// (transcript viejo) o sin pedido legible, queda como antes: true.
 pub fn lo_inicio_la_persona(transcript: &str) -> bool {
-    match pedido_que_abrio_el_turno(transcript) {
-        Some(pedido) => match pedido.get("origin") {
-            None => true,
-            Some(origen) => origen.get("kind").and_then(Value::as_str) == Some("human"),
-        },
-        None => true,
-    }
+    lineas_validas(transcript).rev().find(es_pedido).is_none_or(|pedido| es_de_la_persona(&pedido))
 }
 
 /// Cómo terminó el turno actual, según el transcript.
@@ -135,10 +140,10 @@ pub struct ResumenTurno {
     pub archivos: usize,
 }
 
-/// Resumen del turno en curso, o None si no se encuentra el pedido que lo abrió (el que llama avisa igual).
+/// Resumen desde el inicio del turno, o None si no se encuentra ningún pedido (el que llama avisa igual).
 pub fn resumen_del_turno(transcript: &str) -> Option<ResumenTurno> {
     let lineas: Vec<Value> = lineas_validas(transcript).collect();
-    let desde = lineas.iter().rposition(es_pedido)? + 1;
+    let desde = posicion_del_inicio(&lineas)? + 1;
     let mut fallo = false;
     let mut rutas = HashSet::new();
     for linea in lineas[desde..].iter().filter(|l| l.get("isSidechain").and_then(Value::as_bool) != Some(true)) {
@@ -349,13 +354,72 @@ mod tests {
         assert_eq!(inicio_del_turno(&skill), None);
     }
 
+    // --- el punto de partida es el último pedido de la persona ---
+    // Modos de falla:
+    // - ORDER: avisos de agentes después del pedido (uno o varios) no mueven el inicio; un pedido nuevo sí.
+    // - ABSENT: sin ningún pedido de la persona -> el último aviso, como antes.
+    // - WRONG SHAPE: un `origin` ilegible no es de la persona; sin `origin` sí.
+    // - DUPLICATE: un archivo editado antes y después del aviso cuenta una vez.
+
     #[test]
-    fn un_aviso_con_origen_si_arranca_el_turno_aunque_sea_meta() {
-        // El aviso de un agente en segundo plano despierta a Claude: es el inicio del turno.
-        let aviso = json!({ "type": "user", "isMeta": true, "origin": { "kind": "peer" }, "timestamp": "2026-11-30T14:03:12Z",
+    fn un_aviso_de_agente_no_mueve_el_inicio_del_pedido() {
+        for origen in [json!({ "kind": "task-notification" }), json!({ "kind": "peer" }), json!({}), json!(null)] {
+            let t = unir(&[
+                con_origen(json!({ "kind": "human" }), "2026-11-30T14:03:12Z"),
+                con_origen(origen.clone(), "2026-11-30T14:10:00Z"),
+                asistente("2026-11-30T14:11:00Z"),
+                con_origen(origen.clone(), "2026-11-30T14:20:00Z"),
+            ]);
+            assert_eq!(inicio_del_turno(&t), Some(T0), "{origen}");
+        }
+        // Un pedido sin `origin` es de la persona, y el aviso `isMeta` tampoco lo tapa.
+        let aviso = json!({ "type": "user", "isMeta": true, "origin": { "kind": "peer" }, "timestamp": "2026-11-30T14:09:00Z",
             "message": { "content": "terminó el agente" } }).to_string();
-        let t = unir(&[user(json!("pedido"), "2026-11-30T13:00:00Z"), aviso]);
+        assert_eq!(inicio_del_turno(&unir(&[user(json!("pedido"), "2026-11-30T14:03:12Z"), aviso])), Some(T0));
+    }
+
+    #[test]
+    fn un_pedido_nuevo_de_la_persona_si_mueve_el_inicio() {
+        let t = unir(&[
+            con_origen(json!({ "kind": "human" }), "2026-11-30T13:00:00Z"),
+            con_origen(json!({ "kind": "task-notification" }), "2026-11-30T13:30:00Z"),
+            con_origen(json!({ "kind": "human" }), "2026-11-30T14:03:12Z"),
+            con_origen(json!({ "kind": "task-notification" }), "2026-11-30T14:09:00Z"),
+        ]);
         assert_eq!(inicio_del_turno(&t), Some(T0));
+    }
+
+    #[test]
+    fn sin_pedido_de_la_persona_el_inicio_es_el_ultimo_aviso() {
+        let t = unir(&[
+            con_origen(json!({ "kind": "task-notification" }), "2026-11-30T13:00:00Z"),
+            edita("/r/viejo.rs"),
+            con_origen(json!({ "kind": "peer" }), "2026-11-30T14:03:12Z"),
+            edita("/r/nuevo.rs"),
+        ]);
+        assert_eq!(inicio_del_turno(&t), Some(T0));
+        assert_eq!(resumen_del_turno(&t).map(|r| r.archivos), Some(1));
+    }
+
+    #[test]
+    fn los_archivos_y_el_fallo_cuentan_desde_el_pedido_de_la_persona() {
+        let aviso = con_origen(json!({ "kind": "task-notification" }), "2026-11-30T14:09:00Z");
+        let t = turno_con(&[edita("/r/a.rs"), edita("/r/b.rs"), res(Some(true)), aviso.clone(), edita("/r/a.rs")]);
+        assert_eq!(resumen_del_turno(&t), Some(ResumenTurno { fallo: true, archivos: 2 }));
+        let t = turno_con(&[res(Some(true)), aviso, edita("/r/c.rs"), res(Some(false))]);
+        assert_eq!(resumen_del_turno(&t), Some(ResumenTurno { fallo: false, archivos: 1 }));
+    }
+
+    #[test]
+    fn un_resumen_de_compactacion_no_es_un_pedido() {
+        let compactado = json!({ "type": "user", "isCompactSummary": true, "timestamp": "2026-11-30T14:09:00Z",
+            "message": { "content": "This session is being continued..." } }).to_string();
+        let t = unir(&[con_origen(json!({ "kind": "human" }), "2026-11-30T14:03:12Z"), edita("/r/a.rs"), compactado.clone(), edita("/r/b.rs")]);
+        assert_eq!((inicio_del_turno(&t), resumen_del_turno(&t).map(|r| r.archivos)), (Some(T0), Some(2)));
+        assert_eq!(inicio_del_turno(&compactado), None);
+        // Tampoco convierte en "de la persona" un turno que abrió un agente.
+        let t = unir(&[con_origen(json!({ "kind": "peer" }), "2026-11-30T14:03:12Z"), compactado]);
+        assert!(!lo_inicio_la_persona(&t));
     }
 
     #[test]
