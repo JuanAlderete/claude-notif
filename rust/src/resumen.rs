@@ -50,13 +50,15 @@ pub fn respuestas(eventos: &[Evento]) -> Vec<(usize, u64)> {
         let mut abierta: Option<usize> = None;
         for &i in indices.iter().filter(|&&i| eventos[i].evento != Estado::Permiso) {
             if let (Some(a), Some(inicio)) = (abierta, eventos[i].inicio) {
-                // Sigue contando desde el pedido de antes de la tarjeta: la persona todavía no volvió.
-                if inicio <= eventos[a].ts {
+                if inicio > eventos[a].ts {
+                    let segundos = u64::try_from(inicio - eventos[a].ts).unwrap_or(0) / 1000;
+                    if segundos <= MAX_RESPUESTA_S {
+                        salida.push((a, segundos));
+                    }
+                } else if eventos[a].inicio.is_some() && !eventos[a].suprimido {
+                    // Sigue contando desde el pedido de antes de la tarjeta: la persona todavía no volvió. Una pregunta
+                    // emergente (sin inicio) o un turno silenciado (sin tarjeta) no dejan la espera abierta.
                     continue;
-                }
-                let segundos = u64::try_from(inicio - eventos[a].ts).unwrap_or(0) / 1000;
-                if segundos <= MAX_RESPUESTA_S {
-                    salida.push((a, segundos));
                 }
             }
             abierta = Some(i);

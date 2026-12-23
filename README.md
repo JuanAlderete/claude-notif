@@ -84,7 +84,8 @@ Cada evento del hook que avisa (o que avisaría: también los turnos cortos que 
 tu tiempo de respuesta. Sin `--dias` es hoy (día calendario local); `--dias 7` son los últimos 7 días, contando hoy.
 La respuesta es el tiempo desde un "Terminó" o una pregunta hasta tu próximo pedido en esa sesión; las esperas de más de
 24 horas se ignoran (te fuiste), igual que un "Terminó" al que todavía no volviste. Si antes de que vuelvas llegan más
-tarjetas del mismo chat, es una sola espera, contada desde la primera. Un permiso no cuenta como espera.
+tarjetas del mismo chat, es una sola espera, contada desde la primera (una
+pregunta emergente a mitad de turno no se suma a las anteriores). Un permiso no cuenta como espera.
 
 ```
 Hoy
