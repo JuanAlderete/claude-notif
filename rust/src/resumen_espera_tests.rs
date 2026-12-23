@@ -77,3 +77,23 @@ fn la_espera_cuenta_en_el_dia_de_la_primera_tarjeta() {
     let dos = resumir(&e, medianoche - DIA_MS);
     assert_eq!((dos[0].turnos, dos[0].esperas.clone()), (3, vec![1800]));
 }
+
+#[test]
+fn una_pregunta_emergente_contestada_en_el_turno_no_se_queda_con_el_termino_de_ese_turno() {
+    // Pedido a los 100, pregunta emergente a los 101, el mismo turno termina a los 160 y la persona vuelve a los 165.
+    let e = [ev(Estado::Pregunta, 101, None), ev(Estado::Termino, 160, Some(100)), ev(Estado::Termino, 170, Some(165))];
+    assert_eq!(respuestas(&e), vec![(1, 300)]);
+}
+
+#[test]
+fn un_turno_silenciado_no_abre_la_espera_de_la_tarjeta_que_llega_despues() {
+    let silenciado = Evento { suprimido: true, ..ev(Estado::Termino, 10, Some(9)) };
+    let e = [silenciado, ev(Estado::Termino, 40, Some(9)), ev(Estado::Termino, 70, Some(60))];
+    assert_eq!(respuestas(&e), vec![(1, 1200)]);
+}
+
+#[test]
+fn un_turno_silenciado_que_la_persona_contesta_sigue_contando_como_antes() {
+    let silenciado = Evento { suprimido: true, ..ev(Estado::Termino, 10, Some(9)) };
+    assert_eq!(respuestas(&[silenciado, ev(Estado::Termino, 20, Some(15))]), vec![(0, 300)]);
+}
