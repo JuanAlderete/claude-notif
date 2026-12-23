@@ -4,6 +4,9 @@ Notificaciones nativas de Windows para [Claude Code](https://claude.com/claude-c
 está esperando, y con un clic te lleva a él, sea un chat de la extensión de VS Code o de una terminal.
 
 - **Terminó**: tarjeta oscura que se va sola a los 8 segundos.
+  Si el turno cierra con un subagente, workflow o teammate todavía trabajando (el `background_tasks` del hook `Stop`),
+  no avisa ni queda en el registro: el agente va a seguir solo. Si termina en una pregunta, avisa igual. Los comandos de
+  shell y los monitores en segundo plano no silencian nada.
 - **Te toca** (pide permiso o te hizo una pregunta): tarjeta teñida con el color de énfasis de Windows, que queda
   hasta que la cierres o vayas al chat, con un sonido suave.
 - **Permitir o rechazar desde la tarjeta**: cuando Claude pide permiso para una herramienta, la tarjeta muestra qué
